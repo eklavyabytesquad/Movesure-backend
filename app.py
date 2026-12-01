@@ -715,6 +715,78 @@ async def transporter_update_with_pdf(request: Request):
         return JSONResponse(content={"status": "error", "message": f"Internal server error: {str(e)}"}, status_code=500)
 
 
+SS_MOVESECURE_GSTIN = "09ABUCS5202J1ZV"
+SS_TRANSPORT_GSTIN = "09COVPS5556J1ZT"
+SS_TRANSPORT_NAME = "S S TRANSPORT CORPORATION"
+
+
+@app.post("/api/ewaybill/transfer-to-ss-transport")
+async def transfer_to_ss_transport(request: Request):
+    """
+    Transfer e-way bill(s) from SS MOVESECURE LOGISTICS (current transporter)
+    to S S TRANSPORT CORPORATION (09COVPS5556J1ZT).
+
+    Body: {"eway_bill_number": "481804467363"}
+       or {"eway_bill_numbers": ["481804467363", ...]}
+    Optional: "from_gstin" (default 09ABUCS5202J1ZV — the GSTIN that is
+    currently the transporter and makes the update).
+    """
+    try:
+        data = await request.json()
+        if not data:
+            return JSONResponse(content={"status": "error", "message": "No data provided"}, status_code=400)
+
+        raw = data.get("eway_bill_numbers") or [data.get("eway_bill_number")]
+        numbers = [re.sub(r"\D", "", str(n)) for n in raw if n]
+        numbers = [n for n in numbers if n]
+        if not numbers:
+            return JSONResponse(
+                content={"status": "error", "message": "Provide eway_bill_number or eway_bill_numbers"},
+                status_code=400,
+            )
+        bad = [n for n in numbers if len(n) != 12]
+        if bad:
+            return JSONResponse(
+                content={"status": "error", "message": f"E-way bill number must be 12 digits: {', '.join(bad)}"},
+                status_code=400,
+            )
+        from_gstin = str(data.get("from_gstin") or SS_MOVESECURE_GSTIN).strip().upper()
+
+        results = []
+        for n in numbers:
+            r = await _run(
+                lambda n=n: update_transporter_and_get_pdf(
+                    user_gstin=from_gstin,
+                    eway_bill_number=n,
+                    transporter_id=SS_TRANSPORT_GSTIN,
+                    transporter_name=SS_TRANSPORT_NAME,
+                )
+            )
+            r = dict(r)
+            r["eway_bill_number"] = n
+            results.append(r)
+
+        if len(results) == 1:
+            single = results[0]
+            single.update({"from_gstin": from_gstin, "to_gstin": SS_TRANSPORT_GSTIN, "to_name": SS_TRANSPORT_NAME})
+            return _response(single)
+
+        ok = sum(1 for r in results if r.get("status") == "success")
+        return JSONResponse(
+            content={
+                "status": "success" if ok == len(results) else ("partial" if ok else "error"),
+                "message": f"{ok}/{len(results)} e-way bills transferred to {SS_TRANSPORT_NAME}",
+                "from_gstin": from_gstin,
+                "to_gstin": SS_TRANSPORT_GSTIN,
+                "results": results,
+            },
+            status_code=200 if ok else 400,
+        )
+    except Exception as e:
+        log.exception("Error in transfer_to_ss_transport: %s", e)
+        return JSONResponse(content={"status": "error", "message": f"Internal server error: {str(e)}"}, status_code=500)
+
+
 @app.post("/api/extend-ewaybill")
 async def extend_ewaybill(request: Request):
     try:
