@@ -40,11 +40,18 @@ from services.consignor.public_tracking_service import (
 from services.catalog.station_catalog_service import generate_station_catalog_pdf, SAMPLE_CONSIGNOR as CATALOG_SAMPLE_CONSIGNOR
 from services.catalog.custom_station_list_service import generate_custom_station_list_pdf, available_states as station_list_states
 from services.catalog.rate_list_service import generate_rate_list_pdf, SAMPLE_CONSIGNOR
+from services.bilty.party_freight_bill_service import (
+    build_party_freight_bill, generate_party_freight_bill_pdf, generate_party_tracking_sheet_pdf,
+    DEFAULT_COMPANY_GSTIN as PARTY_BILL_COMPANY_GSTIN, DEFAULT_RATE_PER_KG as PARTY_BILL_RATE,
+    DEFAULT_MIN_WEIGHT as PARTY_BILL_MIN_WT, DEFAULT_BILTY_CHARGE as PARTY_BILL_BILTY_CHRG,
+    DEFAULT_PICKUP_LABOUR_RATE as PARTY_BILL_PICKUP_RATE,
+)
 from services.catalog.tracking_card_service import generate_tracking_card_pdf, SAMPLE_GSTIN, SAMPLE_CONSIGNOR as TRACKING_SAMPLE_CONSIGNOR
 from services.catalog.tracking_qr_service import generate_tracking_qr, find_consignor, tracking_url, ConsignorNotFound
 from services.ewaybill.consolidated_ewaybill_service import create_consolidated_ewaybill
 from services.ewaybill.transporter_id_service import update_transporter_id
 from services.ewaybill.transporter_update_with_pdf_service import update_transporter_and_get_pdf
+from services.ewaybill.challan_transfer_service import transfer_challan_ewbs_to_ss_transport
 from services.ewaybill.extend_ewaybill_service import extend_ewaybill_validity
 from services.ewaybill.distance_service import get_distance
 from services.ewaybill.gstin_details_service import get_gstin_details
@@ -529,6 +536,79 @@ async def get_tracking_qr_info(gstin: str = Query(None), consignor_id: str = Que
         return JSONResponse(content={"status": "error", "message": f"Internal server error: {str(e)}"}, status_code=500)
 
 
+def _party_bill_kwargs(consignor_gst, consignor_name, from_date, to_date, company_gstin,
+                       rate_per_kg, min_weight, bilty_charge, bill_no, pickup_labour_rate=PARTY_BILL_PICKUP_RATE):
+    return dict(pickup_labour_rate=pickup_labour_rate, consignor_gst=consignor_gst, consignor_name=consignor_name, from_date=from_date,
+                to_date=to_date, company_gstin=company_gstin, rate_per_kg=rate_per_kg,
+                min_weight=min_weight, bilty_charge=bilty_charge, bill_no=bill_no)
+
+
+@app.get("/api/bilty/party-freight-bill")
+async def party_freight_bill_json(
+    consignor_gst: str = Query(None), consignor_name: str = Query(None),
+    from_date: str = Query(None), to_date: str = Query(None),
+    company_gstin: str = Query(PARTY_BILL_COMPANY_GSTIN),
+    rate_per_kg: float = Query(PARTY_BILL_RATE), min_weight: float = Query(PARTY_BILL_MIN_WT),
+    bilty_charge: float = Query(PARTY_BILL_BILTY_CHRG), bill_no: str = Query(None),
+    pickup_labour_rate: float = Query(PARTY_BILL_PICKUP_RATE),
+):
+    """Freight bill for one consignor: max(wt, min_weight) x rate_per_kg + bilty_charge per bilty (JSON)."""
+    try:
+        kw = _party_bill_kwargs(consignor_gst, consignor_name, from_date, to_date, company_gstin,
+                                rate_per_kg, min_weight, bilty_charge, bill_no, pickup_labour_rate)
+        result = await _run(lambda: build_party_freight_bill(**kw))
+        return _response(result)
+    except Exception as e:
+        log.exception("Error in party_freight_bill_json: %s", e)
+        return JSONResponse(content={"status": "error", "message": f"Internal server error: {str(e)}"}, status_code=500)
+
+
+@app.get("/api/bilty/party-freight-bill/pdf")
+async def party_freight_bill_pdf(
+    consignor_gst: str = Query(None), consignor_name: str = Query(None),
+    from_date: str = Query(None), to_date: str = Query(None),
+    company_gstin: str = Query(PARTY_BILL_COMPANY_GSTIN),
+    rate_per_kg: float = Query(PARTY_BILL_RATE), min_weight: float = Query(PARTY_BILL_MIN_WT),
+    bilty_charge: float = Query(PARTY_BILL_BILTY_CHRG), bill_no: str = Query(None),
+    pickup_labour_rate: float = Query(PARTY_BILL_PICKUP_RATE),
+):
+    """Same bill as /api/bilty/party-freight-bill, rendered as a PDF."""
+    try:
+        kw = _party_bill_kwargs(consignor_gst, consignor_name, from_date, to_date, company_gstin,
+                                rate_per_kg, min_weight, bilty_charge, bill_no, pickup_labour_rate)
+        pdf, res = await _run(lambda: generate_party_freight_bill_pdf(**kw))
+        if pdf is None:
+            return _response(res)
+        fname = res["bill"]["bill_no"].replace("/", "-") + ".pdf"
+        return Response(content=pdf, media_type="application/pdf",
+                        headers={"Content-Disposition": f'inline; filename="{fname}"'})
+    except Exception as e:
+        log.exception("Error in party_freight_bill_pdf: %s", e)
+        return JSONResponse(content={"status": "error", "message": f"Internal server error: {str(e)}"}, status_code=500)
+
+
+@app.get("/api/bilty/party-tracking-sheet/pdf")
+async def party_tracking_sheet_pdf(
+    consignor_gst: str = Query(None), consignor_name: str = Query(None),
+    from_date: str = Query(None), to_date: str = Query(None),
+    company_gstin: str = Query(PARTY_BILL_COMPANY_GSTIN), bill_no: str = Query(None),
+):
+    """Tracking sheet for the same bilties as the party freight bill: dispatch date, transport,
+    challan, truck and a QR to each bilty PDF (when one exists)."""
+    try:
+        kw = _party_bill_kwargs(consignor_gst, consignor_name, from_date, to_date, company_gstin,
+                                PARTY_BILL_RATE, PARTY_BILL_MIN_WT, PARTY_BILL_BILTY_CHRG, bill_no)
+        pdf, res = await _run(lambda: generate_party_tracking_sheet_pdf(**kw))
+        if pdf is None:
+            return _response(res)
+        fname = "tracking-" + res["bill"]["bill_no"].replace("/", "-") + ".pdf"
+        return Response(content=pdf, media_type="application/pdf",
+                        headers={"Content-Disposition": f'inline; filename="{fname}"'})
+    except Exception as e:
+        log.exception("Error in party_tracking_sheet_pdf: %s", e)
+        return JSONResponse(content={"status": "error", "message": f"Internal server error: {str(e)}"}, status_code=500)
+
+
 @app.get("/api/catalog/rate-list")
 async def get_rate_list_pdf(consignor_name: str = Query(SAMPLE_CONSIGNOR)):
     """Professional per-consignor freight rate list PDF, from S S Transport Corporation."""
@@ -784,6 +864,35 @@ async def transfer_to_ss_transport(request: Request):
         )
     except Exception as e:
         log.exception("Error in transfer_to_ss_transport: %s", e)
+        return JSONResponse(content={"status": "error", "message": f"Internal server error: {str(e)}"}, status_code=500)
+
+
+@app.api_route("/api/ewaybill/transfer-challan-to-ss-transport", methods=["GET", "POST"])
+async def transfer_challan_to_ss_transport(request: Request):
+    """
+    Transfer every SS MOVESECURE e-way bill on a challan to S S TRANSPORT CORPORATION.
+
+    POST body: {"challan_no": "0420"}   (optional: "dry_run": true, "from_gstin")
+    GET:       /api/ewaybill/transfer-challan-to-ss-transport?challan_no=0420&dry_run=true
+    Picks bilties on the challan (transit_details) whose company is SS Movesecure,
+    skips cancelled bilties, and updates the transporter of each e-way bill.
+    """
+    try:
+        data = dict(request.query_params)
+        if request.method == "POST":
+            try:
+                data.update(await request.json() or {})
+            except Exception:
+                pass
+        dry = str(data.get("dry_run", "")).lower() in ("1", "true", "yes")
+        from_gstin = str(data.get("from_gstin") or SS_MOVESECURE_GSTIN).strip().upper()
+        # no 30 s cap here: a full challan can hold 50+ e-way bills
+        result = await asyncio.to_thread(transfer_challan_ewbs_to_ss_transport,
+                                         data.get("challan_no"), from_gstin, dry)
+        code = result.pop("status_code", 200 if result.get("status") in ("success", "partial") else 500)
+        return JSONResponse(content=result, status_code=code)
+    except Exception as e:
+        log.exception("Error in transfer_challan_to_ss_transport: %s", e)
         return JSONResponse(content={"status": "error", "message": f"Internal server error: {str(e)}"}, status_code=500)
 
 
