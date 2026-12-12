@@ -216,6 +216,11 @@ from services.invoices.invoice_service import (
 from services.invoices.payment_service import (
     add_payment, list_payments, delete_payment,
 )
+from services.invoices.bilty_link_service import (
+    get_challan_bill_view, list_challans_bill_summary, list_unbilled_bilties,
+    search_bilty_for_bill, list_pending_bills, suggest_bilties,
+    link_invoice_to_bilty, unlink_invoice_bilty, get_invoice_bilty_history,
+)
 from services.analytics.party_analytics_service import get_party_analytics
 
 
@@ -3734,15 +3739,128 @@ async def invoice_list(
     transport_name: str = Query(None),
     page: int = Query(1),
     page_size: int = Query(50),
+    search: str = Query(None, description="invoice no, buyer, seller, pvt marks, GR, challan, buyer GSTIN"),
+    challan_no: str = Query(None),
+    is_advance: Optional[bool] = Query(None),
 ):
     try:
         result = await _run(
             list_invoices,
             tenant_id, receiver_id, status, payment_status,
             invoice_type, from_date, to_date, gr_no, transport_name,
-            page, page_size,
+            page, page_size, search, challan_no, is_advance,
         )
         return _response(result)
+    except Exception as e:
+        return JSONResponse(content={"status": "error", "message": str(e)}, status_code=500)
+
+
+# ── Bills ↔ Bilties (challan-wise) ── registered before /api/invoice/{invoice_id} ──
+
+@app.get("/api/invoice/challans")
+async def invoice_challans_summary(
+    from_date: str = Query(None),
+    to_date: str = Query(None),
+    branch_id: str = Query(None),
+    limit: int = Query(30),
+):
+    """One row per challan: bilties total / billed / party-only / no-bill, bills used."""
+    try:
+        return _response(await _run(list_challans_bill_summary, from_date, to_date, branch_id, limit))
+    except Exception as e:
+        return JSONResponse(content={"status": "error", "message": str(e)}, status_code=500)
+
+
+@app.get("/api/invoice/challan/{challan_no}")
+async def invoice_challan_view(challan_no: str = Path(...), with_suggestions: bool = Query(True)):
+    """Every bilty on a challan with its bills, bill status and summary."""
+    try:
+        return _response(await _run(get_challan_bill_view, challan_no, with_suggestions))
+    except Exception as e:
+        return JSONResponse(content={"status": "error", "message": str(e)}, status_code=500)
+
+
+@app.get("/api/invoice/unbilled-bilties")
+async def invoice_unbilled_bilties(
+    challan_no: str = Query(None),
+    from_date: str = Query(None),
+    to_date: str = Query(None),
+    station: str = Query(None),
+    search: str = Query(None),
+    include_party_only: bool = Query(False),
+    limit: int = Query(300),
+):
+    """Manual bilties that still need a bill (pick list for Create Invoice)."""
+    try:
+        return _response(await _run(
+            list_unbilled_bilties, challan_no, from_date, to_date, station, search, include_party_only, limit,
+        ))
+    except Exception as e:
+        return JSONResponse(content={"status": "error", "message": str(e)}, status_code=500)
+
+
+@app.get("/api/invoice/bilty-search")
+async def invoice_bilty_search(gr_no: str = Query(...)):
+    """Find a bilty by GR (manual + regular) with challan and bills on it."""
+    try:
+        return _response(await _run(search_bilty_for_bill, gr_no))
+    except Exception as e:
+        return JSONResponse(content={"status": "error", "message": str(e)}, status_code=500)
+
+
+@app.get("/api/invoice/pending-bills")
+async def invoice_pending_bills(
+    tenant_id: str = Query(None),
+    only_advance: bool = Query(False),
+    from_date: str = Query(None),
+    with_suggestions: bool = Query(True),
+):
+    """Bills not linked to any bilty yet (advance bills + never-linked), with bilty suggestions."""
+    try:
+        return _response(await _run(list_pending_bills, tenant_id, only_advance, from_date, with_suggestions))
+    except Exception as e:
+        return JSONResponse(content={"status": "error", "message": str(e)}, status_code=500)
+
+
+@app.get("/api/invoice/suggest-bilties")
+async def invoice_suggest_bilties(
+    invoice_id: str = Query(None),
+    pvt_marks: str = Query(None),
+    seller_name: str = Query(None),
+    days: int = Query(45),
+):
+    """Ranked manual bilties for a bill by pvt marks (BASE/packages) + billing firm."""
+    try:
+        return _response(await _run(suggest_bilties, invoice_id, pvt_marks, seller_name, days))
+    except Exception as e:
+        return JSONResponse(content={"status": "error", "message": str(e)}, status_code=500)
+
+
+@app.post("/api/invoice/{invoice_id}/link-bilty")
+async def invoice_link_bilty(request: Request, invoice_id: str = Path(...)):
+    try:
+        return _response(await _run(link_invoice_to_bilty, invoice_id, await request.json()))
+    except Exception as e:
+        return JSONResponse(content={"status": "error", "message": str(e)}, status_code=500)
+
+
+@app.delete("/api/invoice/{invoice_id}/link-bilty/{link_id}")
+async def invoice_unlink_bilty(
+    invoice_id: str = Path(...),
+    link_id: str = Path(...),
+    unlinked_by: str = Query(None),
+    reason: str = Query(None),
+):
+    try:
+        return _response(await _run(unlink_invoice_bilty, invoice_id, link_id, unlinked_by, reason))
+    except Exception as e:
+        return JSONResponse(content={"status": "error", "message": str(e)}, status_code=500)
+
+
+@app.get("/api/invoice/{invoice_id}/history")
+async def invoice_bilty_history(invoice_id: str = Path(...)):
+    try:
+        return _response(await _run(get_invoice_bilty_history, invoice_id))
     except Exception as e:
         return JSONResponse(content={"status": "error", "message": str(e)}, status_code=500)
 

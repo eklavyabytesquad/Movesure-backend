@@ -21,6 +21,7 @@ from datetime import datetime, timezone
 from typing import Optional
 
 from services.supabase_client import get_supabase
+from services.invoices import bilty_link_service as bl
 
 MASTER_COLS = (
     "id, invoice_no, invoice_series_id, invoice_type, invoice_date, due_date, "
@@ -37,7 +38,7 @@ MASTER_COLS = (
     "payment_status, paid_amount, balance_amount, "
     "is_e_invoice, irn, ack_no, ack_date, qr_code_data, e_invoice_status, e_invoice_error, "
     "e_way_bill, original_invoice_id, original_invoice_no, credit_debit_reason, "
-    "pdf_url, pdf_bucket, notes, terms_and_conditions, "
+    "pdf_url, pdf_bucket, notes, terms_and_conditions, is_advance, "
     "status, is_active, cancelled_at, cancelled_by, cancel_reason, "
     "created_by, updated_by, created_at, updated_at"
 )
@@ -224,8 +225,20 @@ def create_invoice(body: dict) -> dict:
         if not line_items:
             return {"status": "error", "message": "line_items cannot be empty", "status_code": 400}
 
+        # Bilty link (optional). Leave it out + is_advance=true for an advance bill.
+        link_ref = body.pop("link_bilty", None)
+        force_link = bool(body.pop("force_link", False))
+        fill_parties = body.pop("fill_bilty_parties", True)
+
         sb = get_supabase()
         now = _now()
+
+        link_target = None
+        if link_ref:
+            link_target, err = bl.check_link(sb, None, link_ref, force_link)
+            if err:
+                return err
+            body["is_advance"] = False
 
         supply_type_hint = "INTER" if body.get("supply_type") in ("EXPORT", "SEZ") else (
             "INTER" if body.get("buyer_state_code") and body.get("seller_state_code")
@@ -270,11 +283,23 @@ def create_invoice(body: dict) -> dict:
 
         lines_res = sb.table("invoices").insert(calc_lines).execute()
 
+        bilty_links = []
+        if link_target:
+            inv_row = {**master_res.data[0]}
+            bilty_links.append(bl.apply_link(
+                sb, inv_row, link_target, body.get("created_by"), fill_parties,
+                link_ref.get("link_type") or ("SUGGESTED" if link_ref.get("suggested") else "DIRECT"),
+                link_ref.get("remarks"),
+            ))
+            master_res.data[0]["gr_no"] = inv_row.get("gr_no") or link_target["gr_no"]
+            master_res.data[0]["challan_no"] = inv_row.get("challan_no") or link_target.get("challan_no")
+
         return {
             "status": "success",
             "data": {
                 **master_res.data[0],
                 "line_items": lines_res.data or [],
+                "bilty_links": bilty_links,
             },
         }
     except Exception as e:
@@ -295,10 +320,13 @@ def list_invoices(
     transport_name: Optional[str] = None,
     page: int = 1,
     page_size: int = 50,
+    search: Optional[str] = None,
+    challan_no: Optional[str] = None,
+    is_advance: Optional[bool] = None,
 ) -> dict:
     try:
         sb = get_supabase()
-        q = sb.table("invoice_master").select(MASTER_COLS).eq("is_active", True)
+        q = sb.table("invoice_master").select(MASTER_COLS, count="exact").eq("is_active", True)
 
         if tenant_id:
             q = q.eq("tenant_id", tenant_id)
@@ -318,10 +346,25 @@ def list_invoices(
             q = q.eq("gr_no", gr_no)
         if transport_name:
             q = q.ilike("transport_name", f"%{transport_name}%")
+        if challan_no:
+            q = q.eq("challan_no", challan_no.zfill(4) if challan_no.isdigit() and len(challan_no) < 4 else challan_no)
+        if is_advance is not None:
+            q = q.eq("is_advance", is_advance)
+        if search:
+            k = re.sub(r"[,()*%]", " ", search).strip()
+            if k:
+                q = q.or_(
+                    f"invoice_no.ilike.*{k}*,buyer_name.ilike.*{k}*,seller_name.ilike.*{k}*,"
+                    f"pvt_marks.ilike.*{k}*,gr_no.ilike.*{k}*,challan_no.ilike.*{k}*,buyer_gstin.ilike.*{k}*"
+                )
 
+        page = max(1, page)
+        page_size = max(1, min(page_size, 500))
         offset = (page - 1) * page_size
-        res = q.order("invoice_date", desc=True).range(offset, offset + page_size - 1).execute()
-        return {"status": "success", "data": res.data or [], "page": page, "page_size": page_size}
+        res = (q.order("invoice_date", desc=True).order("created_at", desc=True)
+               .range(offset, offset + page_size - 1).execute())
+        return {"status": "success", "data": res.data or [], "page": page, "page_size": page_size,
+                "total": res.count}
     except Exception as e:
         return {"status": "error", "message": str(e), "status_code": 500}
 
@@ -349,11 +392,17 @@ def get_invoice(invoice_id: str) -> dict:
             .execute()
         )
 
+        try:
+            links = bl.get_invoice_links(sb, invoice_id)
+        except Exception:
+            links = []
+
         return {
             "status": "success",
             "data": {
                 **master_res.data,
                 "line_items": lines_res.data or [],
+                "bilty_links": links,
             },
         }
     except Exception as e:
@@ -382,6 +431,8 @@ def update_invoice(invoice_id: str, body: dict) -> dict:
 
         body.pop("id", None)
         body.pop("invoice_no", None)
+        body.pop("bilty_links", None)
+        bl.protect_link_fields(sb, invoice_id, body)
         body["updated_at"] = _now()
 
         res = (
@@ -420,9 +471,20 @@ def edit_invoice(invoice_id: str, body: dict) -> dict:
         if chk.data.get("status") == "CANCELLED":
             return {"status": "error", "message": "Cannot edit a cancelled invoice", "status_code": 400}
 
+        link_ref = body.pop("link_bilty", None)
+        force_link = bool(body.pop("force_link", False))
+        fill_parties = body.pop("fill_bilty_parties", True)
+        body.pop("bilty_links", None)
+
         line_items = body.pop("line_items", None)
         if line_items is None:
             return {"status": "error", "message": "line_items is required for full edit", "status_code": 400}
+
+        link_target = None
+        if link_ref:
+            link_target, err = bl.check_link(sb, invoice_id, link_ref, force_link)
+            if err and not err.get("already_linked"):
+                return err
         if not line_items:
             return {"status": "error", "message": "line_items cannot be empty", "status_code": 400}
 
@@ -445,6 +507,8 @@ def edit_invoice(invoice_id: str, body: dict) -> dict:
         for f in ("id", "invoice_no", "invoice_series_id", "created_by", "created_at",
                   "paid_amount", "payment_status"):
             body.pop(f, None)
+
+        bl.protect_link_fields(sb, invoice_id, body)
 
         header_update = {
             **body,
@@ -473,11 +537,17 @@ def edit_invoice(invoice_id: str, body: dict) -> dict:
 
         lines_res = sb.table("invoices").insert(calc_lines).execute()
 
+        if link_target:
+            link_type = link_ref.get("link_type") or ("ADVANCE" if master_res.data[0].get("is_advance") else "DIRECT")
+            bl.apply_link(sb, master_res.data[0], link_target, body.get("updated_by"), fill_parties,
+                          link_type, link_ref.get("remarks"))
+
         return {
             "status": "success",
             "data": {
                 **master_res.data[0],
                 "line_items": lines_res.data or [],
+                "bilty_links": bl.get_invoice_links(sb, invoice_id),
             },
         }
     except Exception as e:
@@ -515,7 +585,12 @@ def cancel_invoice(invoice_id: str, cancelled_by: str, cancel_reason: Optional[s
             .eq("id", invoice_id)
             .execute()
         )
-        return {"status": "success", "message": "Invoice cancelled", "data": res.data[0] if res.data else {}}
+        out = {"status": "success", "message": "Invoice cancelled", "data": res.data[0] if res.data else {}}
+        try:
+            out["bilty_links_removed"] = bl.unlink_all_for_invoice(sb, invoice_id, cancelled_by or None, cancel_reason or "Bill cancelled")
+        except Exception as e:
+            out["warning"] = f"Bill cancelled, but its bilty links could not be removed: {e}"
+        return out
     except Exception as e:
         return {"status": "error", "message": str(e), "status_code": 500}
 
@@ -533,7 +608,12 @@ def delete_invoice(invoice_id: str) -> dict:
         )
         if not res.data:
             return {"status": "error", "message": "Invoice not found", "status_code": 404}
-        return {"status": "success", "message": "Invoice deleted"}
+        out = {"status": "success", "message": "Invoice deleted"}
+        try:
+            out["bilty_links_removed"] = bl.unlink_all_for_invoice(sb, invoice_id, None, "Bill deleted")
+        except Exception as e:
+            out["warning"] = f"Bill deleted, but its bilty links could not be removed: {e}"
+        return out
     except Exception as e:
         return {"status": "error", "message": str(e), "status_code": 500}
 
