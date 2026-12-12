@@ -171,8 +171,16 @@ def _moved_links(sb, sbs_ids=(), bilty_ids=()) -> list[dict]:
 
 def _cancelled_bill_entries(sb, moved: list[dict], invoices: dict) -> dict:
     """{('sbs'|'bilty', id): [cancelled bill entries]} with where each bill went."""
-    new_links = {l["id"]: l for l in _fetch_in(sb, "invoice_bilty_links", LINK_COLS, "id",
-                                               {l.get("moved_to_link_id") for l in moved})}
+    # follow the chain A → B → C … so an old bilty also shows where the bill is now
+    new_links: dict = {}
+    want = {l.get("moved_to_link_id") for l in moved}
+    for _ in range(50):
+        want = {i for i in want if i and i not in new_links}
+        if not want:
+            break
+        got = _fetch_in(sb, "invoice_bilty_links", LINK_COLS, "id", want)
+        new_links.update({l["id"]: l for l in got})
+        want = {l.get("moved_to_link_id") for l in got}
     missing = {l["invoice_id"] for l in moved} - set(invoices)
     if missing:
         invoices = {**invoices, **{i["id"]: i for i in _fetch_in(sb, "invoice_master", INV_COLS, "id", missing)}}
@@ -182,10 +190,20 @@ def _cancelled_bill_entries(sb, moved: list[dict], invoices: dict) -> dict:
         if not inv:
             continue
         to = new_links.get(l.get("moved_to_link_id")) or {}
+        cur, hops, seen = to, 1 if to else 0, set()
+        while cur.get("link_status") == "MOVED" and cur.get("moved_to_link_id") in new_links and cur["id"] not in seen:
+            seen.add(cur["id"])
+            cur = new_links[cur["moved_to_link_id"]]
+            hops += 1
         entry = {**_invoice_brief(inv), "link_id": l["id"], "linked_at": l["linked_at"],
                  "moved_at": l.get("unlinked_at"), "reason": l.get("unlink_reason"),
                  "moved_to_gr_no": to.get("gr_no"), "moved_to_challan_no": to.get("challan_no"),
-                 "moved_to_station": to.get("station")}
+                 "moved_to_station": to.get("station"),
+                 # where the bill is now (after all later moves); null if it was later unlinked
+                 "current_gr_no": cur.get("gr_no") if cur.get("is_active") else None,
+                 "current_challan_no": cur.get("challan_no") if cur.get("is_active") else None,
+                 "current_link_id": cur.get("id") if cur.get("is_active") else None,
+                 "moves_after": hops}
         key = ("sbs", l["station_bilty_id"]) if l.get("station_bilty_id") else ("bilty", l["bilty_id"])
         out.setdefault(key, []).append(entry)
     return out
