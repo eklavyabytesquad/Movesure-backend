@@ -5,10 +5,27 @@ CRUD for invoice_tenants — the company/firm that issues invoices.
 """
 from __future__ import annotations
 
+import re
 from datetime import datetime, timezone
 from typing import Optional
 
 from services.supabase_client import get_supabase
+
+_TEMPLATE_RE = re.compile(r"^template[0-9]+$")
+
+
+def _check_template(body: dict) -> Optional[dict]:
+    """print_template must look like 'template1', 'template2' … (a file in the frontend templates folder)."""
+    if "print_template" not in body:
+        return None
+    v = str(body.get("print_template") or "").strip().lower()
+    if not v:
+        body.pop("print_template")  # blank → keep current / DB default
+        return None
+    if not _TEMPLATE_RE.match(v):
+        return {"status": "error", "message": "print_template must be like 'template1' or 'template2'", "status_code": 400}
+    body["print_template"] = v
+    return None
 
 TENANT_COLS = (
     "id, company_name, trade_name, gstin, pan, "
@@ -17,7 +34,7 @@ TENANT_COLS = (
     "logo_url, signature_url, "
     "bank_name, bank_account_no, bank_ifsc, bank_branch, upi_id, "
     "invoice_prefix, default_payment_terms, default_tax_type, "
-    "default_notes, terms_and_conditions, "
+    "default_notes, terms_and_conditions, print_template, "
     "consignor_id, is_active, created_by, updated_by, created_at, updated_at"
 )
 
@@ -65,6 +82,10 @@ def create_tenant(body: dict) -> dict:
     try:
         if not body.get("company_name"):
             return {"status": "error", "message": "company_name is required", "status_code": 400}
+        body = dict(body)
+        err = _check_template(body)
+        if err:
+            return err
         sb = get_supabase()
         now = _now()
         payload = {**body, "created_at": now, "updated_at": now}
@@ -80,6 +101,10 @@ def create_tenant(body: dict) -> dict:
 
 def update_tenant(tenant_id: str, body: dict) -> dict:
     try:
+        body = dict(body)
+        err = _check_template(body)
+        if err:
+            return err
         sb = get_supabase()
         payload = {**body, "updated_at": _now()}
         payload.pop("id", None)

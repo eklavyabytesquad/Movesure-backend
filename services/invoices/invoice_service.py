@@ -38,7 +38,7 @@ MASTER_COLS = (
     "payment_status, paid_amount, balance_amount, "
     "is_e_invoice, irn, ack_no, ack_date, qr_code_data, e_invoice_status, e_invoice_error, "
     "e_way_bill, original_invoice_id, original_invoice_no, credit_debit_reason, "
-    "pdf_url, pdf_bucket, notes, terms_and_conditions, is_advance, "
+    "pdf_url, pdf_bucket, notes, terms_and_conditions, is_advance, print_template_override, "
     "status, is_active, cancelled_at, cancelled_by, cancel_reason, "
     "created_by, updated_by, created_at, updated_at"
 )
@@ -82,7 +82,45 @@ def _sanitize(body: dict) -> dict:
             out[k] = None
         else:
             out[k] = v
+    if "print_template_override" in out:
+        out["print_template_override"] = _norm_template(out["print_template_override"])
+    out.pop("print_template", None)  # resolved value from GET, not a column
+    out.pop("print_template_source", None)
     return out
+
+
+# ── Print template (jsPDF templates/templateN.js in the frontend) ─────────────
+
+DEFAULT_TEMPLATE = "template1"
+_TEMPLATE_RE = re.compile(r"^template[0-9]+$")
+
+
+def _norm_template(v) -> Optional[str]:
+    """'Template2' → 'template2'; blank or invalid → None (use the firm's template)."""
+    v = str(v or "").strip().lower()
+    return v if _TEMPLATE_RE.match(v) else None
+
+
+def attach_print_template(sb, invoices: list[dict]) -> list[dict]:
+    """
+    Add the template to print each bill with:
+      print_template         — 'template1' | 'template2' | …
+      print_template_source  — BILL (override on this bill) | FIRM (invoice_tenants) | DEFAULT
+    """
+    need = {i.get("tenant_id") for i in invoices if i.get("tenant_id") and not _norm_template(i.get("print_template_override"))}
+    firm = {}
+    if need:
+        rows = sb.table("invoice_tenants").select("id, print_template").in_("id", list(need)).execute().data or []
+        firm = {r["id"]: _norm_template(r.get("print_template")) for r in rows}
+    for i in invoices:
+        own = _norm_template(i.get("print_template_override"))
+        if own:
+            i["print_template"], i["print_template_source"] = own, "BILL"
+        elif firm.get(i.get("tenant_id")):
+            i["print_template"], i["print_template_source"] = firm[i["tenant_id"]], "FIRM"
+        else:
+            i["print_template"], i["print_template_source"] = DEFAULT_TEMPLATE, "DEFAULT"
+    return invoices
 
 
 # ── Auto invoice number ───────────────────────────────────────────────────────
@@ -294,6 +332,7 @@ def create_invoice(body: dict) -> dict:
             master_res.data[0]["gr_no"] = inv_row.get("gr_no") or link_target["gr_no"]
             master_res.data[0]["challan_no"] = inv_row.get("challan_no") or link_target.get("challan_no")
 
+        attach_print_template(sb, [master_res.data[0]])
         return {
             "status": "success",
             "data": {
@@ -363,7 +402,7 @@ def list_invoices(
         offset = (page - 1) * page_size
         res = (q.order("invoice_date", desc=True).order("created_at", desc=True)
                .range(offset, offset + page_size - 1).execute())
-        return {"status": "success", "data": res.data or [], "page": page, "page_size": page_size,
+        return {"status": "success", "data": attach_print_template(sb, res.data or []), "page": page, "page_size": page_size,
                 "total": res.count}
     except Exception as e:
         return {"status": "error", "message": str(e), "status_code": 500}
@@ -397,6 +436,7 @@ def get_invoice(invoice_id: str) -> dict:
         except Exception:
             links = []
 
+        attach_print_template(sb, [master_res.data])
         return {
             "status": "success",
             "data": {
@@ -542,6 +582,7 @@ def edit_invoice(invoice_id: str, body: dict) -> dict:
             bl.apply_link(sb, master_res.data[0], link_target, body.get("updated_by"), fill_parties,
                           link_type, link_ref.get("remarks"))
 
+        attach_print_template(sb, [master_res.data[0]])
         return {
             "status": "success",
             "data": {
