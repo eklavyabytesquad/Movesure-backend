@@ -50,7 +50,8 @@ INV_COLS = (
 LINK_COLS = (
     "id, invoice_id, bilty_source, station_bilty_id, bilty_id, gr_no, challan_no, station, "
     "pvt_marks, filled_bilty_parties, link_type, remarks, is_active, linked_by, linked_at, "
-    "unlinked_by, unlinked_at, unlink_reason, link_status, moved_to_link_id, moved_from_link_id"
+    "unlinked_by, unlinked_at, unlink_reason, link_status, moved_to_link_id, moved_from_link_id, "
+    "is_downloaded, first_downloaded_at, last_downloaded_at, last_downloaded_by, download_count"
 )
 SBS_COLS = (
     "id, gr_no, station, city_id, consignor, consignee, contents, no_of_packets, weight, "
@@ -104,6 +105,12 @@ def split_marks(pvt_marks: Optional[str]) -> tuple[str, Optional[int]]:
 def _party_key(name: Optional[str]) -> str:
     """First 3 letters/digits — 'KOMLEY ENT.P' and 'KOMALEY ENTERPRISES' both → 'KOM'."""
     return re.sub(r"[^A-Z0-9]", "", (name or "").upper())[:3]
+
+
+def _dl(l: dict) -> dict:
+    """Download fields of a link, for the bill entries on bilty rows."""
+    return {"is_downloaded": bool(l.get("is_downloaded")), "download_count": l.get("download_count") or 0,
+            "last_downloaded_at": l.get("last_downloaded_at")}
 
 
 def _invoice_brief(inv: dict) -> dict:
@@ -300,7 +307,8 @@ def _resolve_challans(sb, challan_nos: list[str]) -> tuple[dict, dict[str, list[
         inv = invoices.get(l["invoice_id"])
         if not inv:
             continue
-        entry = {**_invoice_brief(inv), "link_id": l["id"], "linked_at": l["linked_at"], "link_type": l["link_type"]}
+        entry = {**_invoice_brief(inv), "link_id": l["id"], "linked_at": l["linked_at"], "link_type": l["link_type"],
+                 **_dl(l)}
         if l.get("station_bilty_id"):
             by_sbs.setdefault(l["station_bilty_id"], []).append(entry)
         if l.get("bilty_id"):
@@ -356,6 +364,8 @@ def _summarize(bilties: list[dict]) -> dict:
         "bills_moved_out": sum(len(b.get("cancelled_bills") or []) for b in live),
         "not_found": sum(1 for b in live if b["bill_status"] == "NOT_FOUND"),
         "bills_used": len(bills),
+        "bills_downloaded": sum(1 for b in live for i in b.get("bills", []) if i.get("is_downloaded")),
+        "bills_not_downloaded": sum(1 for b in live for i in b.get("bills", []) if not i.get("is_downloaded")),
         "bills_amount": round(sum(float(i.get("total_amount") or 0) for i in bills.values()), 2),
         "by_seller": sorted(by_seller.values(), key=lambda x: -x["bills"]),
     }
@@ -568,14 +578,14 @@ def search_bilty_for_bill(gr_no: str) -> dict:
             made = (s.get("created_at") or "")[:10]
             u["challan_no"] = next((t["challan_no"] for t in transit
                                     if not t.get("bilty_id") and (t.get("created_at") or "")[:10] >= made), None)
-            u["bills"] = [{**_invoice_brief(invs[l["invoice_id"]]), "link_id": l["id"]} for l in links
+            u["bills"] = [{**_invoice_brief(invs[l["invoice_id"]]), "link_id": l["id"], **_dl(l)} for l in links
                           if l.get("station_bilty_id") == s["id"] and l["invoice_id"] in invs]
             u["cancelled_bills"] = cancelled.get(("sbs", s["id"]), [])
             rows.append(u)
         for b in reg:
             u = _unify_bilty(b, cities)
             u["challan_no"] = next((t["challan_no"] for t in transit if t.get("bilty_id") == b["id"]), None)
-            u["bills"] = [{**_invoice_brief(invs[l["invoice_id"]]), "link_id": l["id"]} for l in links
+            u["bills"] = [{**_invoice_brief(invs[l["invoice_id"]]), "link_id": l["id"], **_dl(l)} for l in links
                           if l.get("bilty_id") == b["id"] and l["invoice_id"] in invs]
             u["cancelled_bills"] = cancelled.get(("bilty", b["id"]), [])
             rows.append(u)
@@ -1058,5 +1068,42 @@ def get_invoice_bilty_history(invoice_id: str) -> dict:
                 "timeline": events,
             },
         }
+    except Exception as e:
+        return _err(str(e), 500)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# PUBLIC: downloaded flag
+# ══════════════════════════════════════════════════════════════════════════════
+
+def mark_invoice_downloaded(invoice_id: str, body: dict) -> dict:
+    """
+    Mark the bill as downloaded (PDF downloaded / printed) on its bilty link(s).
+    body: link_id (optional — default: every ACTIVE link of the bill),
+          downloaded_by (user uuid), is_downloaded (default true; false = reset)
+    Each true call adds 1 to download_count.
+    """
+    try:
+        sb = get_supabase()
+        flag = body.get("is_downloaded", True) is not False
+        q = sb.table("invoice_bilty_links").select(LINK_COLS).eq("invoice_id", invoice_id)
+        q = q.eq("id", body["link_id"]) if body.get("link_id") else q.eq("is_active", True)
+        links = q.execute().data or []
+        if not links:
+            return _err("No bilty link found for this bill" if not body.get("link_id") else "Link not found", 404)
+        now, by, out = _now(), body.get("downloaded_by") or None, []
+        for l in links:
+            if flag:
+                upd = {"is_downloaded": True, "last_downloaded_at": now, "last_downloaded_by": by,
+                       "download_count": (l.get("download_count") or 0) + 1}
+                if not l.get("first_downloaded_at"):
+                    upd["first_downloaded_at"] = now
+            else:
+                upd = {"is_downloaded": False}
+            res = sb.table("invoice_bilty_links").update(upd).eq("id", l["id"]).execute()
+            out.append(res.data[0] if res.data else {**l, **upd})
+        return {"status": "success",
+                "message": f"{len(out)} link(s) marked {'downloaded' if flag else 'not downloaded'}",
+                "data": out}
     except Exception as e:
         return _err(str(e), 500)

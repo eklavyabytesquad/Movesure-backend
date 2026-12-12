@@ -220,7 +220,7 @@ from services.invoices.bilty_link_service import (
     get_challan_bill_view, list_challans_bill_summary, list_unbilled_bilties,
     search_bilty_for_bill, list_pending_bills, suggest_bilties,
     link_invoice_to_bilty, unlink_invoice_bilty, get_invoice_bilty_history,
-    move_invoice_bilty,
+    move_invoice_bilty, mark_invoice_downloaded,
 )
 from services.analytics.party_analytics_service import get_party_analytics
 
@@ -3863,6 +3863,19 @@ async def invoice_move_bilty(request: Request, invoice_id: str = Path(...), link
     """Move a bill to a new bilty (old bilty lost/cancelled). Old bilty then shows BILL_CANCELLED."""
     try:
         return _response(await _run(move_invoice_bilty, invoice_id, link_id, await request.json()))
+    except Exception as e:
+        return JSONResponse(content={"status": "error", "message": str(e)}, status_code=500)
+
+
+@app.post("/api/invoice/{invoice_id}/downloaded")
+async def invoice_mark_downloaded(request: Request, invoice_id: str = Path(...)):
+    """Mark the bill downloaded on its bilty link(s). Body: link_id?, downloaded_by?, is_downloaded? (default true)."""
+    try:
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        return _response(await _run(mark_invoice_downloaded, invoice_id, body or {}))
     except Exception as e:
         return JSONResponse(content={"status": "error", "message": str(e)}, status_code=500)
 
