@@ -19,6 +19,8 @@ Background
 
 Bill status of a bilty
   BILLED      — at least one active bill linked in the system
+  BILL_CANCELLED — no active bill, but a bill was moved off it to another bilty
+                (bilty lost / cancelled, bill reprinted on a new bilty — migration 029)
   PARTY_ONLY  — consignor/consignee are filled but no bill is linked
                 (regular bilties, or a manual bilty billed before this feature)
   NO_BILL     — consignor empty and no bill linked  → needs a bill
@@ -48,7 +50,7 @@ INV_COLS = (
 LINK_COLS = (
     "id, invoice_id, bilty_source, station_bilty_id, bilty_id, gr_no, challan_no, station, "
     "pvt_marks, filled_bilty_parties, link_type, remarks, is_active, linked_by, linked_at, "
-    "unlinked_by, unlinked_at, unlink_reason"
+    "unlinked_by, unlinked_at, unlink_reason, link_status, moved_to_link_id, moved_from_link_id"
 )
 SBS_COLS = (
     "id, gr_no, station, city_id, consignor, consignee, contents, no_of_packets, weight, "
@@ -159,6 +161,44 @@ def _active_links(sb, sbs_ids=(), bilty_ids=(), invoice_ids=()) -> list[dict]:
     return out
 
 
+def _moved_links(sb, sbs_ids=(), bilty_ids=()) -> list[dict]:
+    """Links whose bill was moved off this bilty to another one (old bilty → BILL_CANCELLED)."""
+    mv = lambda q: q.eq("link_status", "MOVED")
+    links = _fetch_in(sb, "invoice_bilty_links", LINK_COLS, "station_bilty_id", sbs_ids, mv)
+    links += _fetch_in(sb, "invoice_bilty_links", LINK_COLS, "bilty_id", bilty_ids, mv)
+    return list({l["id"]: l for l in links}.values())
+
+
+def _cancelled_bill_entries(sb, moved: list[dict], invoices: dict) -> dict:
+    """{('sbs'|'bilty', id): [cancelled bill entries]} with where each bill went."""
+    new_links = {l["id"]: l for l in _fetch_in(sb, "invoice_bilty_links", LINK_COLS, "id",
+                                               {l.get("moved_to_link_id") for l in moved})}
+    missing = {l["invoice_id"] for l in moved} - set(invoices)
+    if missing:
+        invoices = {**invoices, **{i["id"]: i for i in _fetch_in(sb, "invoice_master", INV_COLS, "id", missing)}}
+    out: dict = {}
+    for l in moved:
+        inv = invoices.get(l["invoice_id"])
+        if not inv:
+            continue
+        to = new_links.get(l.get("moved_to_link_id")) or {}
+        entry = {**_invoice_brief(inv), "link_id": l["id"], "linked_at": l["linked_at"],
+                 "moved_at": l.get("unlinked_at"), "reason": l.get("unlink_reason"),
+                 "moved_to_gr_no": to.get("gr_no"), "moved_to_challan_no": to.get("challan_no"),
+                 "moved_to_station": to.get("station")}
+        key = ("sbs", l["station_bilty_id"]) if l.get("station_bilty_id") else ("bilty", l["bilty_id"])
+        out.setdefault(key, []).append(entry)
+    return out
+
+
+def _bill_status(u: dict) -> str:
+    if u.get("bills"):
+        return "BILLED"
+    if u.get("cancelled_bills"):
+        return "BILL_CANCELLED"
+    return "PARTY_ONLY" if not _blank(u.get("consignor")) else "NO_BILL"
+
+
 def _unify_sbs(r: dict, cities: dict) -> dict:
     city = cities.get(r.get("city_id")) or {}
     return {
@@ -233,8 +273,10 @@ def _resolve_challans(sb, challan_nos: list[str]) -> tuple[dict, dict[str, list[
         {b.get("to_city_id") for b in bilties.values()} | {s.get("city_id") for s in chosen_sbs.values()},
     )
 
-    links = _active_links(sb, sbs_ids={s["id"] for s in chosen_sbs.values()}, bilty_ids=reg_ids)
+    sbs_ids = {s["id"] for s in chosen_sbs.values()}
+    links = _active_links(sb, sbs_ids=sbs_ids, bilty_ids=reg_ids)
     invoices = {i["id"]: i for i in _fetch_in(sb, "invoice_master", INV_COLS, "id", {l["invoice_id"] for l in links})}
+    cancelled = _cancelled_bill_entries(sb, _moved_links(sb, sbs_ids, reg_ids), invoices)
     by_sbs, by_bilty = {}, {}
     for l in links:
         inv = invoices.get(l["invoice_id"])
@@ -254,23 +296,20 @@ def _resolve_challans(sb, challan_nos: list[str]) -> tuple[dict, dict[str, list[
                 continue
             u = _unify_bilty(b, cities)
             u["bills"] = by_bilty.get(b["id"], [])
+            u["cancelled_bills"] = cancelled.get(("bilty", b["id"]), [])
         else:
             s = chosen_sbs.get((t["challan_no"], t["gr_no"]))
             if not s:
                 out[t["challan_no"]].append({
-                    "source": "UNKNOWN", "gr_no": t["gr_no"], "bills": [],
+                    "source": "UNKNOWN", "gr_no": t["gr_no"], "bills": [], "cancelled_bills": [],
                     "bill_status": "NOT_FOUND", "challan_no": t["challan_no"],
                 })
                 continue
             u = _unify_sbs(s, cities)
             u["bills"] = by_sbs.get(s["id"], [])
+            u["cancelled_bills"] = cancelled.get(("sbs", s["id"]), [])
         u["challan_no"] = t["challan_no"]
-        if u["bills"]:
-            u["bill_status"] = "BILLED"
-        elif not _blank(u.get("consignor")):
-            u["bill_status"] = "PARTY_ONLY"
-        else:
-            u["bill_status"] = "NO_BILL"
+        u["bill_status"] = _bill_status(u)
         out[t["challan_no"]].append(u)
 
     for c in out:
@@ -295,6 +334,8 @@ def _summarize(bilties: list[dict]) -> dict:
         "billed": sum(1 for b in live if b["bill_status"] == "BILLED"),
         "party_only": sum(1 for b in live if b["bill_status"] == "PARTY_ONLY"),
         "no_bill": sum(1 for b in live if b["bill_status"] == "NO_BILL"),
+        "bill_cancelled": sum(1 for b in live if b["bill_status"] == "BILL_CANCELLED"),
+        "bills_moved_out": sum(len(b.get("cancelled_bills") or []) for b in live),
         "not_found": sum(1 for b in live if b["bill_status"] == "NOT_FOUND"),
         "bills_used": len(bills),
         "bills_amount": round(sum(float(i.get("total_amount") or 0) for i in bills.values()), 2),
@@ -452,7 +493,9 @@ def list_unbilled_bilties(
             if not include_party_only:
                 q = q.or_("consignor.is.null,consignor.eq.")
             sbs = q.order("created_at", desc=True).limit(2000).execute().data or []
-            linked = {l["station_bilty_id"] for l in _active_links(sb, sbs_ids=[s["id"] for s in sbs])}
+            ids = [s["id"] for s in sbs]
+            linked = {l["station_bilty_id"] for l in _active_links(sb, sbs_ids=ids)}
+            linked |= {l["station_bilty_id"] for l in _moved_links(sb, sbs_ids=ids)}  # bill moved off → BILL_CANCELLED
             sbs = [s for s in sbs if s["id"] not in linked]
             if not include_party_only:
                 sbs = [s for s in sbs if _blank(s.get("consignor"))]
@@ -470,6 +513,7 @@ def list_unbilled_bilties(
                 u["challan_no"] = next((t["challan_no"] for t in tr_by_gr.get(s["gr_no"], [])
                                         if (t.get("created_at") or "")[:10] >= made), None)
                 u["bills"] = []
+                u["cancelled_bills"] = []
                 u["bill_status"] = "NO_BILL" if _blank(s.get("consignor")) else "PARTY_ONLY"
                 rows.append(u)
 
@@ -497,6 +541,8 @@ def search_bilty_for_bill(gr_no: str) -> dict:
                    .in_("gr_no", list({gr, gr.upper()})).order("created_at").execute().data or [])
         links = _active_links(sb, sbs_ids=[s["id"] for s in sbs], bilty_ids=[b["id"] for b in reg])
         invs = {i["id"]: i for i in _fetch_in(sb, "invoice_master", INV_COLS, "id", {l["invoice_id"] for l in links})}
+        cancelled = _cancelled_bill_entries(
+            sb, _moved_links(sb, [s["id"] for s in sbs], [b["id"] for b in reg]), invs)
 
         rows = []
         for s in sbs:
@@ -506,15 +552,17 @@ def search_bilty_for_bill(gr_no: str) -> dict:
                                     if not t.get("bilty_id") and (t.get("created_at") or "")[:10] >= made), None)
             u["bills"] = [{**_invoice_brief(invs[l["invoice_id"]]), "link_id": l["id"]} for l in links
                           if l.get("station_bilty_id") == s["id"] and l["invoice_id"] in invs]
+            u["cancelled_bills"] = cancelled.get(("sbs", s["id"]), [])
             rows.append(u)
         for b in reg:
             u = _unify_bilty(b, cities)
             u["challan_no"] = next((t["challan_no"] for t in transit if t.get("bilty_id") == b["id"]), None)
             u["bills"] = [{**_invoice_brief(invs[l["invoice_id"]]), "link_id": l["id"]} for l in links
                           if l.get("bilty_id") == b["id"] and l["invoice_id"] in invs]
+            u["cancelled_bills"] = cancelled.get(("bilty", b["id"]), [])
             rows.append(u)
         for u in rows:
-            u["bill_status"] = "BILLED" if u["bills"] else ("PARTY_ONLY" if not _blank(u.get("consignor")) else "NO_BILL")
+            u["bill_status"] = _bill_status(u)
         rows.sort(key=lambda r: r.get("date") or "", reverse=True)
         return {"status": "success", "count": len(rows), "data": rows}
     except Exception as e:
@@ -544,7 +592,9 @@ def list_pending_bills(
             if since:
                 q = q.gte("created_at", since)
             sbs = q.order("created_at", desc=True).limit(5000).execute().data or []
-            linked = {l["station_bilty_id"] for l in _active_links(sb, sbs_ids=[s["id"] for s in sbs])}
+            ids = [s["id"] for s in sbs]
+            linked = {l["station_bilty_id"] for l in _active_links(sb, sbs_ids=ids)}
+            linked |= {l["station_bilty_id"] for l in _moved_links(sb, sbs_ids=ids)}  # lost / cancelled bilty
             sbs = [s for s in sbs if s["id"] not in linked]
             by_base: dict[str, list] = {}
             for s in sbs:
@@ -586,6 +636,7 @@ def suggest_bilties(
         since = (datetime.now(timezone.utc) - timedelta(days=days)).date().isoformat()
         sbs = (sb.table("station_bilty_summary").select(SBS_COLS).gte("created_at", since)
                .ilike("pvt_marks", f"{base}%").limit(500).execute().data or [])
+        moved_off = {l["station_bilty_id"] for l in _moved_links(sb, sbs_ids=[s["id"] for s in sbs])}
         links = _active_links(sb, sbs_ids=[s["id"] for s in sbs])
         linked_to = {}
         for l in links:
@@ -600,8 +651,9 @@ def suggest_bilties(
             u["score"] = sc
             u["already_billed"] = bool(linked_to.get(s["id"]))
             u["linked_invoice_ids"] = linked_to.get(s["id"], [])
+            u["bill_cancelled"] = s["id"] in moved_off and not u["already_billed"]  # bilty lost / cancelled
             out.append(u)
-        out.sort(key=lambda x: (x["already_billed"], -x["score"], x.get("date") or ""), reverse=False)
+        out.sort(key=lambda x: (x["already_billed"] or x["bill_cancelled"], -x["score"], x.get("date") or ""), reverse=False)
         return {"status": "success", "count": len(out), "data": out[:20]}
     except Exception as e:
         return _err(str(e), 500)
@@ -790,11 +842,32 @@ def unlink_invoice_bilty(invoice_id: str, link_id: str, unlinked_by: Optional[st
             return _err("Link is already removed", 400)
         now = _now()
         sb.table("invoice_bilty_links").update({
-            "is_active": False, "unlinked_at": now, "unlinked_by": unlinked_by or None, "unlink_reason": reason,
+            "is_active": False, "link_status": "UNLINKED",
+            "unlinked_at": now, "unlinked_by": unlinked_by or None, "unlink_reason": reason,
         }).eq("id", link_id).execute()
 
-        cleared = False
-        if l["filled_bilty_parties"] and l.get("station_bilty_id"):
+        cleared = _clear_filled_parties(sb, invoice_id, l, now)
+
+        # re-point invoice_master.gr_no / challan_no to a remaining link, or clear
+        rest = _active_links(sb, invoice_ids=[invoice_id])
+        rest.sort(key=lambda x: x["linked_at"])
+        sb.table("invoice_master").update({
+            "gr_no": rest[0]["gr_no"] if rest else "",
+            "challan_no": (rest[0]["challan_no"] or "") if rest else "",
+            "bilty_id": next((r["bilty_id"] for r in rest if r.get("bilty_id")), None),
+            "updated_at": now,
+        }).eq("id", invoice_id).execute()
+
+        return {"status": "success", "message": f"Bill unlinked from bilty {l['gr_no']}",
+                "data": {"link_id": link_id, "gr_no": l["gr_no"], "bilty_parties_cleared": cleared}}
+    except Exception as e:
+        return _err(str(e), 500)
+
+
+def _clear_filled_parties(sb, invoice_id: str, l: dict, now: str) -> bool:
+    """Clear consignor/consignee the link filled on a manual bilty, if no other bill is on it."""
+    cleared = False
+    if l["filled_bilty_parties"] and l.get("station_bilty_id"):
             inv = sb.table("invoice_master").select("seller_name, buyer_name").eq("id", invoice_id).limit(1).execute().data
             s = sb.table("station_bilty_summary").select("consignor, consignee").eq("id", l["station_bilty_id"]).limit(1).execute().data
             still_linked = _active_links(sb, sbs_ids=[l["station_bilty_id"]])
@@ -809,19 +882,81 @@ def unlink_invoice_bilty(invoice_id: str, link_id: str, unlinked_by: Optional[st
                     upd["updated_at"] = now
                     sb.table("station_bilty_summary").update(upd).eq("id", l["station_bilty_id"]).execute()
                     cleared = True
+    return cleared
 
-        # re-point invoice_master.gr_no / challan_no to a remaining link, or clear
-        rest = _active_links(sb, invoice_ids=[invoice_id])
-        rest.sort(key=lambda x: x["linked_at"])
-        sb.table("invoice_master").update({
-            "gr_no": rest[0]["gr_no"] if rest else "",
-            "challan_no": (rest[0]["challan_no"] or "") if rest else "",
-            "bilty_id": next((r["bilty_id"] for r in rest if r.get("bilty_id")), None),
-            "updated_at": now,
-        }).eq("id", invoice_id).execute()
 
-        return {"status": "success", "message": f"Bill unlinked from bilty {l['gr_no']}",
-                "data": {"link_id": link_id, "gr_no": l["gr_no"], "bilty_parties_cleared": cleared}}
+def move_invoice_bilty(invoice_id: str, link_id: str, body: dict) -> dict:
+    """
+    Move a bill from one bilty to another — the old bilty got lost or cancelled but the bill
+    (GST invoice) stays valid and is reprinted on a new bilty.
+
+    body: new bilty — station_bilty_id | bilty_id | gr_no (+ source, challan_no)
+          moved_by, reason (e.g. "bilty 9158 lost"), force (new bilty already has another bill),
+          fill_bilty_parties (default true, on the new bilty),
+          clear_old_bilty_parties (default false: the old bilty keeps its consignor/consignee as record)
+
+    The old link is kept with link_status = MOVED → old bilty shows BILL_CANCELLED.
+    """
+    try:
+        sb = get_supabase()
+        inv = sb.table("invoice_master").select(INV_COLS + ", bilty_id, is_active").eq("id", invoice_id).limit(1).execute().data
+        if not inv or not inv[0].get("is_active"):
+            return _err("Invoice not found", 404)
+        inv = inv[0]
+        if inv.get("status") == "CANCELLED":
+            return _err("Cannot move a cancelled bill", 400)
+
+        old = sb.table("invoice_bilty_links").select(LINK_COLS).eq("id", link_id).eq("invoice_id", invoice_id).limit(1).execute().data
+        if not old:
+            return _err("Link not found", 404)
+        old = old[0]
+        if not old["is_active"]:
+            return _err(f"This bill is no longer on bilty {old['gr_no']}", 400)
+
+        target, err = check_link(sb, invoice_id, body, bool(body.get("force")))
+        if err:
+            return err
+        if (target["station_bilty_id"] and target["station_bilty_id"] == old.get("station_bilty_id")) or \
+           (target["bilty_id"] and target["bilty_id"] == old.get("bilty_id")):
+            return _err("The new bilty is the same as the old one", 400)
+
+        by = body.get("moved_by") or body.get("linked_by")
+        reason = (body.get("reason") or "").strip() or f"moved to bilty {target['gr_no']}"
+        new = apply_link(sb, inv, target, by, body.get("fill_bilty_parties", True),
+                         old.get("link_type") or "DIRECT",
+                         body.get("remarks") or f"moved from bilty {old['gr_no']}: {reason}")
+
+        now = _now()
+        sb.table("invoice_bilty_links").update({
+            "is_active": False, "link_status": "MOVED", "moved_to_link_id": new.get("id"),
+            "unlinked_at": now, "unlinked_by": by or None, "unlink_reason": reason,
+        }).eq("id", link_id).execute()
+        if new.get("id"):
+            sb.table("invoice_bilty_links").update({"moved_from_link_id": link_id}).eq("id", new["id"]).execute()
+
+        cleared = _clear_filled_parties(sb, invoice_id, old, now) if body.get("clear_old_bilty_parties") else False
+
+        # the reprinted bill should carry the new GR / challan
+        hdr = {"gr_no": target["gr_no"], "updated_at": now}
+        if target.get("challan_no"):
+            hdr["challan_no"] = target["challan_no"]
+        elif old.get("challan_no") and (inv.get("challan_no") or "") == old["challan_no"]:
+            hdr["challan_no"] = ""
+        if target["bilty_id"]:
+            hdr["bilty_id"] = target["bilty_id"]
+        elif old.get("bilty_id") and inv.get("bilty_id") == old["bilty_id"]:
+            hdr["bilty_id"] = None
+        sb.table("invoice_master").update(hdr).eq("id", invoice_id).execute()
+
+        return {
+            "status": "success",
+            "message": f"{inv['invoice_no']} moved from bilty {old['gr_no']} to bilty {target['gr_no']}",
+            "data": {
+                "old_link_id": link_id, "old_gr_no": old["gr_no"], "old_challan_no": old.get("challan_no"),
+                "new_link": {**new, "moved_from_link_id": link_id},
+                "old_bilty_parties_cleared": cleared,
+            },
+        }
     except Exception as e:
         return _err(str(e), 500)
 
@@ -883,8 +1018,13 @@ def get_invoice_bilty_history(invoice_id: str) -> dict:
                            "detail": where + (" · consignor/consignee filled on bilty" if l["filled_bilty_parties"] else ""),
                            "link_id": l["id"]})
             if l.get("unlinked_at"):
-                events.append({"at": l["unlinked_at"], "event": "UNLINKED", "by": users.get(l.get("unlinked_by")),
-                               "detail": where + (f" · {l['unlink_reason']}" if l.get("unlink_reason") else ""),
+                moved = l.get("link_status") == "MOVED"
+                to = next((x for x in links if x["id"] == l.get("moved_to_link_id")), None)
+                events.append({"at": l["unlinked_at"], "event": "MOVED" if moved else "UNLINKED",
+                               "by": users.get(l.get("unlinked_by")),
+                               "detail": where + (f" → bilty {to['gr_no']}" if moved and to else "")
+                                         + (" (bill cancelled on old bilty)" if moved else "")
+                                         + (f" · {l['unlink_reason']}" if l.get("unlink_reason") else ""),
                                "link_id": l["id"]})
         if inv.get("cancelled_at"):
             events.append({"at": inv["cancelled_at"], "event": "CANCELLED", "by": users.get(inv.get("cancelled_by")),
@@ -895,6 +1035,7 @@ def get_invoice_bilty_history(invoice_id: str) -> dict:
             "data": {
                 "invoice": _invoice_brief(inv),
                 "active_links": [l for l in links if l["is_active"]],
+                "moved_links": [l for l in links if l.get("link_status") == "MOVED"],
                 "all_links": links,
                 "timeline": events,
             },

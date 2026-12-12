@@ -220,6 +220,7 @@ from services.invoices.bilty_link_service import (
     get_challan_bill_view, list_challans_bill_summary, list_unbilled_bilties,
     search_bilty_for_bill, list_pending_bills, suggest_bilties,
     link_invoice_to_bilty, unlink_invoice_bilty, get_invoice_bilty_history,
+    move_invoice_bilty,
 )
 from services.analytics.party_analytics_service import get_party_analytics
 
@@ -3853,6 +3854,15 @@ async def invoice_unlink_bilty(
 ):
     try:
         return _response(await _run(unlink_invoice_bilty, invoice_id, link_id, unlinked_by, reason))
+    except Exception as e:
+        return JSONResponse(content={"status": "error", "message": str(e)}, status_code=500)
+
+
+@app.post("/api/invoice/{invoice_id}/link-bilty/{link_id}/move")
+async def invoice_move_bilty(request: Request, invoice_id: str = Path(...), link_id: str = Path(...)):
+    """Move a bill to a new bilty (old bilty lost/cancelled). Old bilty then shows BILL_CANCELLED."""
+    try:
+        return _response(await _run(move_invoice_bilty, invoice_id, link_id, await request.json()))
     except Exception as e:
         return JSONResponse(content={"status": "error", "message": str(e)}, status_code=500)
 
