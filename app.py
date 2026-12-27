@@ -166,6 +166,7 @@ from services.ledger.voucher_service import (
     update_voucher, post_ledger_entry, prepare_party_edit, bulk_cancel_vouchers,
 )
 from services.ledger.challan_lookup_service import search_challans, get_challan
+from services.ledger.challan_accounts_service import list_challan_accounts, get_challan_account
 from services.ledger.audit_log_service import list_audit_log
 from services.ledger.quick_entry_service import (
     record_income, record_expense, record_delivery_income, record_delivery_expense,
@@ -4366,6 +4367,29 @@ async def ledger_challans_search(
 async def ledger_challan_get(challan_no: str = Path(...), branch_id: str = Query(None), ledger_id: str = Query(None)):
     try:
         return _response(await _run(get_challan, challan_no, branch_id, ledger_id))
+    except Exception as e:
+        return JSONResponse(content={"status": "error", "message": str(e)}, status_code=500)
+
+
+# ── Challan-wise accounting ────────────────────────────────────
+
+@app.get("/api/ledger/challan-accounts")
+async def ledger_challan_accounts(
+    from_date: str = Query(None), to_date: str = Query(None), branch_id: str = Query(None),
+    q: str = Query(None), only_missing: bool = Query(False), limit: int = Query(100),
+):
+    """One row per challan: freight, truck bhada, loading / unloading labour, total expense, margin."""
+    try:
+        return _response(await _run(list_challan_accounts, from_date, to_date, branch_id, q, only_missing, limit))
+    except Exception as e:
+        return JSONResponse(content={"status": "error", "message": str(e)}, status_code=500)
+
+
+@app.get("/api/ledger/challan-accounts/{challan_no}")
+async def ledger_challan_account(challan_no: str = Path(...), branch_id: str = Query(None)):
+    """Full hisab of one challan: truck, loading labour, unloading labour, other labour, freight."""
+    try:
+        return _response(await _run(get_challan_account, challan_no, branch_id))
     except Exception as e:
         return JSONResponse(content={"status": "error", "message": str(e)}, status_code=500)
 
