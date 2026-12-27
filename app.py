@@ -4354,18 +4354,18 @@ async def ledger_vouchers_bulk_cancel(request: Request):
 @app.get("/api/ledger/challans")
 async def ledger_challans_search(
     q: str = Query(None), branch_id: str = Query(None), days: int = Query(60),
-    limit: int = Query(30), only_dispatched: bool = Query(False),
+    limit: int = Query(30), only_dispatched: bool = Query(False), ledger_id: str = Query(None),
 ):
     try:
-        return _response(await _run(search_challans, q, branch_id, days, limit, only_dispatched))
+        return _response(await _run(search_challans, q, branch_id, days, limit, only_dispatched, ledger_id))
     except Exception as e:
         return JSONResponse(content={"status": "error", "message": str(e)}, status_code=500)
 
 
 @app.get("/api/ledger/challans/{challan_no}")
-async def ledger_challan_get(challan_no: str = Path(...), branch_id: str = Query(None)):
+async def ledger_challan_get(challan_no: str = Path(...), branch_id: str = Query(None), ledger_id: str = Query(None)):
     try:
-        return _response(await _run(get_challan, challan_no, branch_id))
+        return _response(await _run(get_challan, challan_no, branch_id, ledger_id))
     except Exception as e:
         return JSONResponse(content={"status": "error", "message": str(e)}, status_code=500)
 

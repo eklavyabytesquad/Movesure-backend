@@ -26,10 +26,14 @@ def _maps(sb, rows):
     return trucks, staff
 
 
-def _used(sb, nos):
-    """challan_no -> {'bhada': [voucher_no..], 'labour': [voucher_no..]} from active vouchers.
-    Matched by reference_no (with or without leading zeros) and told apart by the expense ledger
-    the voucher debits (Truck Bhada Expense / Labour ... Expense), so a custom note does not hide it."""
+def _used(sb, nos, ledger_id=None):
+    """challan_no -> {'bhada': [entry..], 'labour': [entry..]} from active vouchers.
+
+    entry = {voucher_no, voucher_id, ledger_id, ledger_name, amount, voucher_date}
+    Matched by reference_no (with or without leading zeros). Bhada vs labour is told apart by the
+    expense ledger the voucher debits; the party (driver / labour ledger) is the credited ledger.
+    Loading and Unloading labour are different labour ledgers, so each is tracked separately.
+    """
     out = {n: {"bhada": [], "labour": []} for n in nos}
     if not nos:
         return out
@@ -37,35 +41,47 @@ def _used(sb, nos):
     for n in nos:
         for v in {n, n.lstrip("0") or n}:
             key[v] = n
-    rows = sb.table("vouchers").select("id, voucher_no, reference_no").in_("reference_no", list(key)) \
-             .eq("is_active", True).execute().data or []
+    rows = sb.table("vouchers").select("id, voucher_no, reference_no, total_amount, voucher_date") \
+             .in_("reference_no", list(key)).eq("is_active", True).execute().data or []
     if not rows:
         return out
-    ents = sb.table("voucher_entries").select("voucher_id, ledger_id").in_("voucher_id", [r["id"] for r in rows]) \
-             .eq("entry_type", "dr").execute().data or []
+    ents = sb.table("voucher_entries").select("voucher_id, ledger_id, entry_type") \
+             .in_("voucher_id", [r["id"] for r in rows]).execute().data or []
     lids = list({e["ledger_id"] for e in ents})
-    names = {l["id"]: (l["name"] or "").lower() for l in
+    names = {l["id"]: l["name"] or "" for l in
              (sb.table("ledgers").select("id, name").in_("id", lids).execute().data if lids else [])}
-    kind_of = {}
+    kind_of, party_of = {}, {}
     for e in ents:
-        nm = names.get(e["ledger_id"], "")
-        if "bhada" in nm:
+        nm = names.get(e["ledger_id"], "").lower()
+        if e["entry_type"] == "dr" and "bhada" in nm:
             kind_of[e["voucher_id"]] = "bhada"
-        elif "labour" in nm:
+        elif e["entry_type"] == "dr" and "labour" in nm:
             kind_of[e["voucher_id"]] = "labour"
+        elif e["entry_type"] == "cr":
+            party_of[e["voucher_id"]] = e["ledger_id"]
     for v in rows:
-        k = kind_of.get(v["id"])
-        n = key.get(v["reference_no"])
+        k, n = kind_of.get(v["id"]), key.get(v["reference_no"])
         if k and n in out:
-            out[n][k].append(v["voucher_no"])
+            pid = party_of.get(v["id"])
+            out[n][k].append({"voucher_no": v["voucher_no"], "voucher_id": v["id"], "ledger_id": pid,
+                              "ledger_name": names.get(pid, ""), "amount": v.get("total_amount"),
+                              "voucher_date": v.get("voucher_date"),
+                              "is_this_ledger": bool(ledger_id) and pid == ledger_id})
     return out
 
 
-def _shape(r, trucks, staff, used):
+def _shape(r, trucks, staff, used, ledger_id=None):
     t = trucks.get(r.get("truck_id")) or {}
     d = staff.get(r.get("driver_id")) or {}
     o = staff.get(r.get("owner_id")) or {}
     u = used.get(r["challan_no"], {"bhada": [], "labour": []})
+
+    def flags(kind):
+        all_e = u[kind]
+        mine = [e for e in all_e if e["is_this_ledger"]] if ledger_id else all_e
+        others = [e for e in all_e if not e["is_this_ledger"]] if ledger_id else []
+        return {f"{kind}_added": bool(mine), f"{kind}_vouchers": [e["voucher_no"] for e in mine],
+                f"{kind}_entries": all_e, f"{kind}_other_ledgers": others}
     return {
         "id": r["id"], "challan_no": r["challan_no"], "branch_id": r.get("branch_id"),
         "date": r.get("date"), "dispatch_date": r.get("dispatch_date"),
@@ -74,16 +90,17 @@ def _shape(r, trucks, staff, used):
         "driver_name": d.get("name"), "driver_mobile": d.get("mobile_number"),
         "owner_name": o.get("name"),
         "total_bilty_count": r.get("total_bilty_count") or 0, "remarks": r.get("remarks") or "",
-        "bhada_added": bool(u["bhada"]), "bhada_vouchers": u["bhada"],
-        "labour_added": bool(u["labour"]), "labour_vouchers": u["labour"],
+        **flags("bhada"), **flags("labour"),
         "label": " · ".join(x for x in [f"Challan {r['challan_no']}", t.get("truck_number"), d.get("name"),
                                         (r.get("dispatch_date") or r.get("date") or "")[:10]] if x),
     }
 
 
 def search_challans(q: str | None = None, branch_id: str | None = None, days: int = 60, limit: int = 30,
-                    only_dispatched: bool = False) -> dict:
-    """q empty -> latest challans of the last `days` days. q = challan no (or part of it) or truck number."""
+                    only_dispatched: bool = False, ledger_id: str | None = None) -> dict:
+    """q empty -> latest challans of the last `days` days. q = challan no (or part of it) or truck number.
+    ledger_id = the driver / labour ledger the form is open for: *_added is then true only when THAT
+    ledger already has an entry for the challan (another labour ledger, e.g. Unloading vs Loading, doesn't count)."""
     sb = get_supabase()
     limit = max(1, min(int(limit or 30), 100))
     q = (q or "").strip()
@@ -113,11 +130,11 @@ def search_challans(q: str | None = None, branch_id: str | None = None, days: in
         rows = [r for r in rows if r.get("is_dispatched")]
     rows = rows[:limit]
     trucks, staff = _maps(sb, rows)
-    used = _used(sb, list({r["challan_no"] for r in rows}))
-    return {"status": "success", "data": [_shape(r, trucks, staff, used) for r in rows], "count": len(rows)}
+    used = _used(sb, list({r["challan_no"] for r in rows}), ledger_id)
+    return {"status": "success", "data": [_shape(r, trucks, staff, used, ledger_id) for r in rows], "count": len(rows)}
 
 
-def get_challan(challan_no: str, branch_id: str | None = None) -> dict:
+def get_challan(challan_no: str, branch_id: str | None = None, ledger_id: str | None = None) -> dict:
     """One challan (latest active one with this number) + packages and weight of its bilties."""
     sb = get_supabase()
     no = (challan_no or "").strip()
@@ -132,7 +149,7 @@ def get_challan(challan_no: str, branch_id: str | None = None) -> dict:
     if not rows:
         return _err(f"Challan {no} not found", 404)
     trucks, staff = _maps(sb, rows)
-    out = _shape(rows[0], trucks, staff, _used(sb, [no]))
+    out = _shape(rows[0], trucks, staff, _used(sb, [no], ledger_id), ledger_id)
     grs = [t["gr_no"] for t in sb.table("transit_details").select("gr_no").eq("challan_no", no).execute().data or []]
     pkg = wt = 0.0
     found = set()
