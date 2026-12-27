@@ -18,6 +18,24 @@ LEDGER_COLS = (
     "gstin, pan, address, phone, email, city_id, credit_period_days, credit_limit, "
     "is_bill_wise, is_active, created_by, updated_by, created_at, updated_at"
 )
+_HAS_DESC = None
+
+
+def _cols(sb=None) -> str:
+    """LEDGER_COLS + description once migration 032 has added the column (works before it too)."""
+    global _HAS_DESC
+    if _HAS_DESC is None:
+        try:
+            (sb or get_supabase()).table("ledgers").select("description").limit(1).execute()
+            _HAS_DESC = True
+        except Exception:
+            _HAS_DESC = False
+    return LEDGER_COLS + (", description" if _HAS_DESC else "")
+
+
+def _clean_desc(v):
+    v = (v or "").strip()
+    return v[:500] or None
 
 # The two groups that mean "this ledger represents a person/company you owe
 # or who owes you" — Transporters nests under Sundry Debtors, Drivers and
@@ -105,7 +123,7 @@ def list_ledgers(branch_id: str | None = None, group_id: str | None = None,
                   search: str | None = None, is_active: bool | None = True,
                   page: int = 1, page_size: int = 50) -> dict:
     sb = get_supabase()
-    q = sb.table("ledgers").select(LEDGER_COLS, count="exact").order("name")
+    q = sb.table("ledgers").select(_cols(sb), count="exact").order("name")
     if branch_id:
         q = q.eq("branch_id", branch_id)
     if group_id:
@@ -150,7 +168,7 @@ def list_ledgers(branch_id: str | None = None, group_id: str | None = None,
 
 def get_ledger(ledger_id: str) -> dict:
     sb = get_supabase()
-    res = sb.table("ledgers").select(LEDGER_COLS).eq("id", ledger_id).execute()
+    res = sb.table("ledgers").select(_cols(sb)).eq("id", ledger_id).execute()
     if not res.data:
         return {"status": "error", "message": "Ledger not found", "status_code": 404}
     ledger = res.data[0]
@@ -188,6 +206,7 @@ def create_ledger(data: dict, user_id: str | None = None) -> dict:
         "credit_period_days": data.get("credit_period_days"),
         "credit_limit": data.get("credit_limit"),
         "is_bill_wise": bool(data.get("is_bill_wise", False)),
+        **({"description": _clean_desc(data.get("description"))} if _cols(sb).endswith("description") else {}),
         "created_by": created_by,
     }
     ins = sb.table("ledgers").insert(row).execute()
@@ -201,7 +220,7 @@ def create_ledger(data: dict, user_id: str | None = None) -> dict:
 
 def update_ledger(ledger_id: str, data: dict, user_id: str | None = None) -> dict:
     sb = get_supabase()
-    existing_res = sb.table("ledgers").select(LEDGER_COLS).eq("id", ledger_id).execute().data
+    existing_res = sb.table("ledgers").select(_cols(sb)).eq("id", ledger_id).execute().data
     if not existing_res:
         return {"status": "error", "message": "Ledger not found", "status_code": 404}
     existing = existing_res[0]
@@ -211,7 +230,16 @@ def update_ledger(ledger_id: str, data: dict, user_id: str | None = None) -> dic
         "gstin", "pan", "address", "phone", "email", "city_id",
         "credit_period_days", "credit_limit", "is_bill_wise",
     }
+    if _cols(sb).endswith("description"):
+        allowed.add("description")
     payload = {k: v for k, v in data.items() if k in allowed}
+    if "description" in payload:
+        payload["description"] = _clean_desc(payload["description"])
+    for k in ("phone", "email", "gstin", "pan", "address"):
+        if k in payload and isinstance(payload[k], str):
+            payload[k] = payload[k].strip() or None
+    if payload.get("gstin"):
+        payload["gstin"] = payload["gstin"].upper()
     if not payload:
         return {"status": "error", "message": "No updatable fields provided", "status_code": 400}
     if "name" in payload:
@@ -235,7 +263,7 @@ def update_ledger(ledger_id: str, data: dict, user_id: str | None = None) -> dic
 def set_ledger_status(ledger_id: str, is_active: bool, user_id: str | None = None, force: bool = False) -> dict:
     """Deactivating a ledger that still has a balance is rejected unless force=True."""
     sb = get_supabase()
-    existing_res = sb.table("ledgers").select(LEDGER_COLS).eq("id", ledger_id).execute().data
+    existing_res = sb.table("ledgers").select(_cols(sb)).eq("id", ledger_id).execute().data
     if not existing_res:
         return {"status": "error", "message": "Ledger not found", "status_code": 404}
     existing = existing_res[0]
@@ -391,7 +419,7 @@ def merge_ledgers(source_id: str, into_ledger_id: str, user_id: str | None = Non
     if not into_ledger_id:
         return {"status": "error", "message": "into_ledger_id is required", "status_code": 400}
     sb = get_supabase()
-    rows = sb.table("ledgers").select(LEDGER_COLS).in_("id", [source_id, into_ledger_id]).execute().data or []
+    rows = sb.table("ledgers").select(_cols(sb)).in_("id", [source_id, into_ledger_id]).execute().data or []
     by_id = {r["id"]: r for r in rows}
     if source_id not in by_id:
         return {"status": "error", "message": "Ledger not found", "status_code": 404}
