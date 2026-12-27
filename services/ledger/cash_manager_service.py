@@ -14,7 +14,7 @@ happened), and its closing balance — so "what came in, what went out,
 what's left" is visible at a glance instead of buried in a flat list.
 """
 from services.ledger.ledger_service import get_ledger_balance, get_ledger_statement
-from services.ledger.ledger_helpers import resolve_branch_ledger, CASH_GROUP_NAME
+from services.ledger.ledger_helpers import resolve_branch_ledger, resolve_cash_ledger, CASH_GROUP_NAME
 from services.ledger.quick_entry_service import record_expense
 
 
@@ -73,12 +73,35 @@ def _group_by_day(entries: list[dict]) -> list[dict]:
     return out
 
 
-def get_cash_manager(branch_id: str, from_date: str | None = None, to_date: str | None = None) -> dict:
+def list_cash_ledgers(branch_id: str | None = None) -> dict:
+    """Every active Cash-in-Hand ledger (all branches) for the "Cash: which galla?" picker, with branch name,
+    balance and which one is this branch's own (the default when the user doesn't pick)."""
+    from services.supabase_client import get_supabase
+    sb = get_supabase()
+    group = sb.table("ledger_groups").select("id").eq("name", CASH_GROUP_NAME).execute().data
+    if not group:
+        return {"status": "error", "message": f"No '{CASH_GROUP_NAME}' group exists in the chart of accounts", "status_code": 404}
+    rows = sb.table("ledgers").select("id, name, branch_id").eq("group_id", group[0]["id"]).eq("is_active", True) \
+             .order("name").execute().data or []
+    branches = {b["id"]: b["branch_name"] for b in sb.table("branches").select("id, branch_name").execute().data or []}
+    out = []
+    for r in rows:
+        bal = get_ledger_balance(r["id"])["data"]
+        out.append({"id": r["id"], "name": r["name"], "branch_id": r["branch_id"], "branch_name": branches.get(r["branch_id"]),
+                    "label": f"{r['name']} · {branches.get(r['branch_id']) or ''}".strip(" ·"),
+                    "is_default": bool(branch_id) and r["branch_id"] == branch_id,
+                    "balance": bal["balance"], "balance_type": bal["balance_type"]})
+    out.sort(key=lambda x: (not x["is_default"], x["label"]))
+    return {"status": "success", "data": out}
+
+
+def get_cash_manager(branch_id: str, from_date: str | None = None, to_date: str | None = None,
+                     cash_ledger_id: str | None = None) -> dict:
     """Current balance + a day-by-day breakdown (opening, every entry with
     its time and plain in/out direction, closing) for this branch's
     Cash-in-Hand ledger — every income/expense that ever touched cash,
     regardless of which screen created it."""
-    resolved = resolve_branch_ledger(branch_id, CASH_GROUP_NAME)
+    resolved = resolve_cash_ledger(branch_id, cash_ledger_id)
     if resolved["status"] != "success":
         return resolved
     ledger_id = resolved["data"]["id"]
@@ -105,7 +128,8 @@ def get_cash_manager(branch_id: str, from_date: str | None = None, to_date: str 
 
 def add_cash_expense(data: dict) -> dict:
     """
-    data = { branch_id, expense_ledger_id, amount, reference_no?, narration?, date?, created_by }
+    data = { branch_id, expense_ledger_id, amount, cash_ledger_id? (which galla; default this branch's),
+             reference_no?, narration?, date?, created_by }
     A plain cash-out expense from the Galla — thin wrapper over
     record_expense() with payment_mode pinned to 'cash'.
     """

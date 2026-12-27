@@ -38,7 +38,7 @@ def record_income(data: dict) -> dict:
     if not branch_id or not income_ledger_id or payment_mode not in ("cash", "bank") or not amount or float(amount) <= 0 or not created_by:
         return {"status": "error", "message": "branch_id, income_ledger_id, payment_mode ('cash'/'bank'), amount and created_by are required", "status_code": 400}
 
-    resolved = resolve_payment_ledger(branch_id, payment_mode, data.get("bank_ledger_id"))
+    resolved = resolve_payment_ledger(branch_id, payment_mode, data.get("bank_ledger_id"), data.get("cash_ledger_id"))
     if resolved["status"] != "success":
         return resolved
 
@@ -74,7 +74,7 @@ def record_expense(data: dict) -> dict:
     if not branch_id or not expense_ledger_id or payment_mode not in ("cash", "bank") or not amount or float(amount) <= 0 or not created_by:
         return {"status": "error", "message": "branch_id, expense_ledger_id, payment_mode ('cash'/'bank'), amount and created_by are required", "status_code": 400}
 
-    resolved = resolve_payment_ledger(branch_id, payment_mode, data.get("bank_ledger_id"))
+    resolved = resolve_payment_ledger(branch_id, payment_mode, data.get("bank_ledger_id"), data.get("cash_ledger_id"))
     if resolved["status"] != "success":
         return resolved
 

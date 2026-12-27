@@ -186,7 +186,7 @@ from services.ledger.truck_bhada_service import (
 from services.ledger.labour_kharcha_service import (
     list_labour, create_labour, get_labour_detail, add_labour_expense, pay_labour,
 )
-from services.ledger.cash_manager_service import get_cash_manager, add_cash_expense
+from services.ledger.cash_manager_service import get_cash_manager, add_cash_expense, list_cash_ledgers
 from services.ledger.transport_ledger_service import (
     list_received_challans, get_challan_bilties, list_unassigned, transport_options,
     create_transport_ledger, update_transport_ledger, list_transport_ledgers, get_transport_ledger,
@@ -4946,9 +4946,10 @@ async def ledger_cash_manager(
     branch_id: str = Query(...),
     from_date: str = Query(None),
     to_date:   str = Query(None),
+    cash_ledger_id: str = Query(None),
 ):
     try:
-        result = await _run(get_cash_manager, branch_id, from_date, to_date)
+        result = await _run(get_cash_manager, branch_id, from_date, to_date, cash_ledger_id)
         return _response(result)
     except Exception as e:
         return JSONResponse(content={"status": "error", "message": str(e)}, status_code=500)
@@ -4965,6 +4966,15 @@ async def ledger_cash_manager_expense(request: Request):
 
 
 # ── Bank ledgers (list + default) ───────────────────────────────
+
+@app.get("/api/ledger/cash-ledgers")
+async def ledger_cash_ledgers(branch_id: str = Query(None)):
+    """Every active cash (galla) ledger, all branches - for the 'Cash: which galla?' picker."""
+    try:
+        return _response(await _run(list_cash_ledgers, branch_id))
+    except Exception as e:
+        return JSONResponse(content={"status": "error", "message": str(e)}, status_code=500)
+
 
 @app.get("/api/ledger/banks")
 async def ledger_banks_list(branch_id: str = Query(...)):

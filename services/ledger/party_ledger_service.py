@@ -979,7 +979,7 @@ def collect_from_party(ledger_id: str, data: dict, voucher_id: str | None = None
         lines.append({"ledger_id": ledger_id, "entry_type": "cr", "amount": round(amount - allocated, 2),
                       "bill_allocation_type": "on_account"})
 
-    resolved = resolve_payment_ledger(branch_id, payment_mode, data.get("bank_ledger_id"))
+    resolved = resolve_payment_ledger(branch_id, payment_mode, data.get("bank_ledger_id"), data.get("cash_ledger_id"))
     if resolved["status"] != "success":
         return resolved
     return save_party_voucher({

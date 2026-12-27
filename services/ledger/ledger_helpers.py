@@ -80,9 +80,26 @@ def resolve_branch_ledger(branch_id: str, group_name: str) -> dict:
     return {"status": "success", "data": ledgers[0]}
 
 
-def resolve_payment_ledger(branch_id: str, payment_mode: str, bank_ledger_id: str | None = None) -> dict:
+def resolve_cash_ledger(branch_id: str, cash_ledger_id: str | None = None) -> dict:
+    """cash_ledger_id given -> that ledger, if it is an ACTIVE Cash-in-Hand ledger (any branch: e.g. Kanpur
+    staff paying from the Aligarh galla). Not given -> this branch's own Cash-in-Hand ledger."""
+    if not cash_ledger_id:
+        return resolve_branch_ledger(branch_id, CASH_GROUP_NAME)
+    sb = get_supabase()
+    group = sb.table("ledger_groups").select("id").eq("name", CASH_GROUP_NAME).execute().data
+    if not group:
+        return {"status": "error", "message": f"No '{CASH_GROUP_NAME}' group exists in the chart of accounts", "status_code": 404}
+    row = sb.table("ledgers").select("id, name, branch_id, group_id, is_active").eq("id", cash_ledger_id).execute().data
+    if not row or not row[0]["is_active"] or row[0]["group_id"] != group[0]["id"]:
+        return {"status": "error", "message": "cash_ledger_id is not a valid, active Cash-in-Hand ledger", "status_code": 400}
+    return {"status": "success", "data": {"id": row[0]["id"], "name": row[0]["name"], "branch_id": row[0]["branch_id"]}}
+
+
+def resolve_payment_ledger(branch_id: str, payment_mode: str, bank_ledger_id: str | None = None,
+                           cash_ledger_id: str | None = None) -> dict:
     """
-    payment_mode='cash' -> this branch's one Cash-in-Hand ledger.
+    payment_mode='cash' -> cash_ledger_id if given (any active Cash-in-Hand ledger, e.g. Aligarh or Kanpur galla),
+                           else this branch's one Cash-in-Hand ledger.
     payment_mode='bank' -> bank_ledger_id if given (validated to be an
                            active Bank Accounts ledger for this branch),
                            else this branch's DEFAULT bank ledger
@@ -93,7 +110,7 @@ def resolve_payment_ledger(branch_id: str, payment_mode: str, bank_ledger_id: st
     if payment_mode not in ("cash", "bank"):
         return {"status": "error", "message": "payment_mode must be 'cash' or 'bank'", "status_code": 400}
     if payment_mode == "cash":
-        return resolve_branch_ledger(branch_id, CASH_GROUP_NAME)
+        return resolve_cash_ledger(branch_id, cash_ledger_id)
 
     sb = get_supabase()
     bank_group = sb.table("ledger_groups").select("id").eq("name", BANK_GROUP_NAME).execute().data

@@ -351,7 +351,7 @@ def collect_payment(ledger_id: str, data: dict, voucher_id: str | None = None) -
     if not branch_id or not amount or payment_mode not in ("cash", "bank") or not created_by:
         return {"status": "error", "message": "branch_id, amount, payment_mode ('cash'/'bank') and created_by are required", "status_code": 400}
 
-    resolved = resolve_payment_ledger(branch_id, payment_mode, data.get("bank_ledger_id"))
+    resolved = resolve_payment_ledger(branch_id, payment_mode, data.get("bank_ledger_id"), data.get("cash_ledger_id"))
     if resolved["status"] != "success":
         return resolved
 
@@ -396,7 +396,7 @@ def give_payment(ledger_id: str, data: dict, voucher_id: str | None = None) -> d
     if not branch_id or not amount or payment_mode not in ("cash", "bank") or not created_by:
         return {"status": "error", "message": "branch_id, amount, payment_mode ('cash'/'bank') and created_by are required", "status_code": 400}
 
-    resolved = resolve_payment_ledger(branch_id, payment_mode, data.get("bank_ledger_id"))
+    resolved = resolve_payment_ledger(branch_id, payment_mode, data.get("bank_ledger_id"), data.get("cash_ledger_id"))
     if resolved["status"] != "success":
         return resolved
 
