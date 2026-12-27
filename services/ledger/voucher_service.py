@@ -562,6 +562,84 @@ def cancel_voucher(voucher_id: str, user_id: str | None = None, reason: str | No
     return {"status": "success", "message": f"Voucher {voucher['voucher_no']} cancelled"}
 
 
+def bulk_cancel_vouchers(voucher_ids: list, user_id: str | None = None, reason: str | None = None,
+                         dry_run: bool = False) -> dict:
+    """Cancel many vouchers in one call (the "select entries -> Delete" button).
+
+    Payments (agst_ref / advance / plain) are cancelled before bills (new_ref), so a bill and the payments
+    against it can be deleted together. A bill whose payments are NOT all selected still fails with
+    "Cancel the payments against this bill first" (same rule as cancel_voucher). Each voucher is
+    independent: one failure does not stop the others. dry_run=True only reports what would happen.
+    """
+    ids = list(dict.fromkeys(str(v).strip() for v in (voucher_ids or []) if str(v).strip()))
+    if not ids:
+        return _err("voucher_ids is required (a non-empty list)")
+    if len(ids) > 200:
+        return _err("At most 200 vouchers per call")
+    import uuid as _uuid
+
+    def _ok(x):
+        try:
+            _uuid.UUID(x); return True
+        except ValueError:
+            return False
+    good = [i for i in ids if _ok(i)]
+    sb = get_supabase()
+    vouchers = {}
+    for k in range(0, len(good), 100):
+        for v in sb.table("vouchers").select(VOUCHER_COLS).in_("id", good[k:k + 100]).execute().data or []:
+            vouchers[v["id"]] = v
+    bills_of = {}
+    for k in range(0, len(good), 100):
+        for e in sb.table("voucher_entries").select("voucher_id, bill_reference_id, bill_allocation_type") \
+                   .in_("voucher_id", good[k:k + 100]).execute().data or []:
+            if e.get("bill_allocation_type") == "new_ref" and e.get("bill_reference_id"):
+                bills_of.setdefault(e["voucher_id"], []).append(e["bill_reference_id"])
+
+    results, order = [], []
+    for vid in ids:
+        v = vouchers.get(vid)
+        if not v:
+            results.append({"voucher_id": vid, "status": "error", "message": "Voucher not found"})
+        elif not v["is_active"]:
+            results.append({"voucher_id": vid, "voucher_no": v["voucher_no"], "status": "skipped",
+                            "message": "Already cancelled"})
+        else:
+            order.append(vid)
+    order.sort(key=lambda vid: 1 if vid in bills_of else 0)      # payments first, bills last
+
+    selected = set(order)
+    for vid in order:
+        v = vouchers[vid]
+        if dry_run:
+            blockers = []
+            for bill_id in bills_of.get(vid, []):
+                blockers += [p["voucher_no"] for p in payments_against_bill(sb, bill_id, exclude_voucher_id=vid)
+                             if p.get("id", p.get("voucher_id")) not in selected]
+            results.append({"voucher_id": vid, "voucher_no": v["voucher_no"], "voucher_type": v["voucher_type"],
+                            "amount": v["total_amount"], "voucher_date": v["voucher_date"],
+                            "status": "error" if blockers else "ok",
+                            "message": (f"Cancel the payments against this bill first ({', '.join(blockers)})"
+                                        if blockers else "Will be cancelled")})
+            continue
+        r = cancel_voucher(vid, user_id, reason)
+        results.append({"voucher_id": vid, "voucher_no": v["voucher_no"], "voucher_type": v["voucher_type"],
+                        "amount": v["total_amount"], "voucher_date": v["voucher_date"],
+                        "status": "success" if r.get("status") == "success" else "error",
+                        "message": r.get("message")})
+
+    ok = [r for r in results if r["status"] in ("success", "ok")]
+    bad = [r for r in results if r["status"] == "error"]
+    skipped = [r for r in results if r["status"] == "skipped"]
+    verb = "can be cancelled" if dry_run else "cancelled"
+    return {"status": "success" if ok or not bad else "error",
+            "message": f"{len(ok)} of {len(ids)} entries {verb}" + (f", {len(bad)} failed" if bad else "")
+                       + (f", {len(skipped)} already cancelled" if skipped else ""),
+            "dry_run": dry_run, "cancelled": len(ok), "failed": len(bad), "skipped": len(skipped),
+            "total_amount": round(sum(float(r.get("amount") or 0) for r in ok), 2), "results": results,
+            **({} if ok or not bad else {"status_code": 400})}
+
+
 def payments_against_bill(sb, bill_id: str, exclude_voucher_id: str | None = None) -> list[dict]:
     """Active vouchers that settle (agst_ref) this bill."""
     rows = sb.table("voucher_entries").select("voucher_id").eq("bill_reference_id", bill_id) \

@@ -163,8 +163,9 @@ from services.ledger.ledger_service import (
 from services.ledger.bill_reference_service import list_bills, get_bill, create_bill, update_bill
 from services.ledger.voucher_service import (
     list_vouchers, get_voucher, create_voucher, cancel_voucher,
-    update_voucher, post_ledger_entry, prepare_party_edit,
+    update_voucher, post_ledger_entry, prepare_party_edit, bulk_cancel_vouchers,
 )
+from services.ledger.challan_lookup_service import search_challans, get_challan
 from services.ledger.audit_log_service import list_audit_log
 from services.ledger.quick_entry_service import (
     record_income, record_expense, record_delivery_income, record_delivery_expense,
@@ -4332,6 +4333,39 @@ async def ledger_vouchers_update(request: Request, voucher_id: str = Path(...)):
     try:
         result = await _run(update_voucher, voucher_id, await request.json())
         return _response(result)
+    except Exception as e:
+        return JSONResponse(content={"status": "error", "message": str(e)}, status_code=500)
+
+
+@app.post("/api/ledger/vouchers/bulk-cancel")
+async def ledger_vouchers_bulk_cancel(request: Request):
+    """Cancel (delete) many entries at once. Body: { voucher_ids: [..], reason?, cancelled_by, dry_run? }"""
+    try:
+        data = await request.json()
+        result = await _run(bulk_cancel_vouchers, data.get("voucher_ids"), data.get("cancelled_by"),
+                            data.get("reason"), bool(data.get("dry_run")))
+        return _response(result)
+    except Exception as e:
+        return JSONResponse(content={"status": "error", "message": str(e)}, status_code=500)
+
+
+# ── Challan lookup (Bhada jodo / Kaam jodo forms) ──────────────
+
+@app.get("/api/ledger/challans")
+async def ledger_challans_search(
+    q: str = Query(None), branch_id: str = Query(None), days: int = Query(60),
+    limit: int = Query(30), only_dispatched: bool = Query(False),
+):
+    try:
+        return _response(await _run(search_challans, q, branch_id, days, limit, only_dispatched))
+    except Exception as e:
+        return JSONResponse(content={"status": "error", "message": str(e)}, status_code=500)
+
+
+@app.get("/api/ledger/challans/{challan_no}")
+async def ledger_challan_get(challan_no: str = Path(...), branch_id: str = Query(None)):
+    try:
+        return _response(await _run(get_challan, challan_no, branch_id))
     except Exception as e:
         return JSONResponse(content={"status": "error", "message": str(e)}, status_code=500)
 
