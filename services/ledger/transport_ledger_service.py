@@ -447,12 +447,17 @@ def list_received_challans(from_date=None, to_date=None, branch_id=None, page: i
     by_ch: dict[str, list] = {}
     for t in transit:
         by_ch.setdefault(t["challan_no"], []).append(t["gr_no"])
+    from services.ledger.hub_status_service import statuses_for, completions_for, hub_view, count_views, completion_view
+    hub_st = statuses_for(sb, [c["challan_no"] for c in challans])
+    hub_done = completions_for(sb, [c["challan_no"] for c in challans])
     rows = []
     for c in challans:
         grs = by_ch.get(c["challan_no"], [])
         assigned = [g for g in grs if g in links]
+        hc = count_views([hub_view(hub_st.get((c["challan_no"], g)), links.get(g)) for g in grs])
         rows.append({**c, "branch_name": branches.get(c["branch_id"]), "bilty_count": len(grs),
-                     "assigned_count": len(assigned), "unassigned_count": len(grs) - len(assigned)})
+                     "assigned_count": len(assigned), "unassigned_count": len(grs) - len(assigned),
+                     "hub_counts": hc, "completion": completion_view(hub_done.get(c["challan_no"]), hc)})
     return {"status": "success", "data": {"rows": rows, "total": total, "page": page, "page_size": page_size}}
 
 
@@ -484,6 +489,10 @@ def _rows_for(sb, transit: list[dict]) -> list[dict]:
             "proof": ctx.proof(gr),
         })
         out.append(row)
+    from services.ledger.hub_status_service import statuses_for, hub_view
+    hub_st = statuses_for(sb, list({r["challan_no"] for r in out if r.get("challan_no")}))
+    for r in out:
+        r["hub"] = hub_view(hub_st.get((r.get("challan_no"), r["gr_no"])), r["assigned"], r.get("packages"))
     out.sort(key=lambda r: (r.get("challan_no") or "", r["gr_no"]))
     return out
 
@@ -498,6 +507,8 @@ def get_challan_bilties(challan_no: str) -> dict:
         return _err("Challan not found", 404)
     transit = sb.table("transit_details").select("gr_no, bilty_id, challan_no").eq("challan_no", challan_no).execute().data or []
     rows = _rows_for(sb, transit)
+    from services.ledger.hub_status_service import completions_for, count_views, completion_view, tables_ready
+    hc = count_views([r["hub"] for r in rows])
     return {"status": "success", "data": {
         "challan": ch[0], "bilties": rows,
         "totals": {
@@ -505,6 +516,9 @@ def get_challan_bilties(challan_no: str) -> dict:
             "to_pay_total": round(sum(r["to_pay_amount"] for r in rows), 2),
             "paid_total": round(sum(r["paid_amount"] for r in rows), 2),
         },
+        "hub_counts": hc,
+        "completion": completion_view(completions_for(sb, [challan_no]).get(challan_no), hc),
+        "hub_ready": tables_ready(sb),
     }}
 
 

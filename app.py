@@ -167,6 +167,9 @@ from services.ledger.voucher_service import (
 )
 from services.ledger.challan_lookup_service import search_challans, get_challan
 from services.ledger.challan_accounts_service import list_challan_accounts, get_challan_account
+from services.ledger.hub_status_service import (
+    get_challan_hub, set_hub_status, complete_challan, reopen_challan, list_godown, bilty_hub_history,
+)
 from services.ledger.audit_log_service import list_audit_log
 from services.ledger.quick_entry_service import (
     record_income, record_expense, record_delivery_income, record_delivery_expense,
@@ -4367,6 +4370,61 @@ async def ledger_challans_search(
 async def ledger_challan_get(challan_no: str = Path(...), branch_id: str = Query(None), ledger_id: str = Query(None)):
     try:
         return _response(await _run(get_challan, challan_no, branch_id, ledger_id))
+    except Exception as e:
+        return JSONResponse(content={"status": "error", "message": str(e)}, status_code=500)
+
+
+# ── Hub unloading status (Crossing done / Godown / Not received / Short) ──
+
+@app.get("/api/ledger/hub/challans/{challan_no}")
+async def hub_challan_status(challan_no: str = Path(...)):
+    """Every bilty's hub status + counts + completion state for one challan."""
+    try:
+        return _response(await _run(get_challan_hub, challan_no))
+    except Exception as e:
+        return JSONResponse(content={"status": "error", "message": str(e)}, status_code=500)
+
+
+@app.post("/api/ledger/hub/status")
+async def hub_set_status(request: Request):
+    """{ challan_no?, items: [{gr_no, status, transport_id?, received_packages?, remark?}], post_to_ledger?, updated_by }"""
+    try:
+        return _response(await _run(set_hub_status, await request.json()))
+    except Exception as e:
+        return JSONResponse(content={"status": "error", "message": str(e)}, status_code=500)
+
+
+@app.post("/api/ledger/hub/challans/{challan_no}/complete")
+async def hub_complete_challan(request: Request, challan_no: str = Path(...)):
+    """{ updated_by, remark?, confirm_open_items? }"""
+    try:
+        return _response(await _run(complete_challan, challan_no, await request.json()))
+    except Exception as e:
+        return JSONResponse(content={"status": "error", "message": str(e)}, status_code=500)
+
+
+@app.post("/api/ledger/hub/challans/{challan_no}/reopen")
+async def hub_reopen_challan(request: Request, challan_no: str = Path(...)):
+    """{ updated_by, reason? }"""
+    try:
+        return _response(await _run(reopen_challan, challan_no, await request.json()))
+    except Exception as e:
+        return JSONResponse(content={"status": "error", "message": str(e)}, status_code=500)
+
+
+@app.get("/api/ledger/hub/godown")
+async def hub_godown(status: str = Query(None), from_date: str = Query(None), to_date: str = Query(None), q: str = Query(None)):
+    """Bilties still in godown / short / not received, across all challans."""
+    try:
+        return _response(await _run(list_godown, status, from_date, to_date, q))
+    except Exception as e:
+        return JSONResponse(content={"status": "error", "message": str(e)}, status_code=500)
+
+
+@app.get("/api/ledger/hub/bilty/{gr_no}/history")
+async def hub_bilty_history(gr_no: str = Path(...)):
+    try:
+        return _response(await _run(bilty_hub_history, gr_no))
     except Exception as e:
         return JSONResponse(content={"status": "error", "message": str(e)}, status_code=500)
 
