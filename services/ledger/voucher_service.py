@@ -195,6 +195,12 @@ def get_voucher(voucher_id: str) -> dict:
         ledger = e.pop("ledgers", None)
         e["ledger_name"] = ledger.get("name") if ledger else None
     voucher["entries"] = entries
+    try:
+        from services.ledger.voucher_attachment_service import attachments_for_voucher
+        voucher["attachments"] = attachments_for_voucher(sb, voucher_id)
+    except Exception:
+        voucher["attachments"] = []
+    voucher["attachment_count"] = len(voucher["attachments"])
 
     return {"status": "success", "data": voucher}
 

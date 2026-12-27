@@ -19,11 +19,11 @@ logging.getLogger("uvicorn.access").setLevel(logging.WARNING)  # we log ourselve
 
 log = logging.getLogger("movesure")
 
-from fastapi import FastAPI, Request, Query, Path, UploadFile, File
+from fastapi import FastAPI, Request, Query, Path, UploadFile, File, Form
 from fastapi.responses import JSONResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
-from typing import Optional
+from typing import Optional, List
 from contextlib import asynccontextmanager
 from datetime import datetime
 import asyncio
@@ -4337,6 +4337,56 @@ async def ledger_vouchers_update(request: Request, voucher_id: str = Path(...)):
     try:
         result = await _run(update_voucher, voucher_id, await request.json())
         return _response(result)
+    except Exception as e:
+        return JSONResponse(content={"status": "error", "message": str(e)}, status_code=500)
+
+
+# ── Voucher attachments (optional images / PDFs on any transaction; bucket `bill`) ──
+
+@app.get("/api/ledger/vouchers/{voucher_id}/attachments")
+async def ledger_voucher_attachments_list(voucher_id: str = Path(...)):
+    try:
+        from services.ledger.voucher_attachment_service import list_attachments
+        return _response(await _run(list_attachments, voucher_id))
+    except Exception as e:
+        return JSONResponse(content={"status": "error", "message": str(e)}, status_code=500)
+
+
+@app.post("/api/ledger/vouchers/{voucher_id}/attachments")
+async def ledger_voucher_attachments_upload(
+    voucher_id: str = Path(...),
+    files: List[UploadFile] = File(...),
+    caption: Optional[str] = Form(None),
+    user_id: Optional[str] = Form(None),
+):
+    """multipart/form-data: files (1..10, repeat the field), caption?, user_id?.
+    jpg/png/webp/heic/pdf, max 10 MB each, max 25 per transaction."""
+    try:
+        from services.ledger.voucher_attachment_service import upload_attachments
+        payload = [(await f.read(), f.content_type, f.filename) for f in files]
+        return _response(await _run(upload_attachments, voucher_id, payload, caption, user_id))
+    except Exception as e:
+        return JSONResponse(content={"status": "error", "message": str(e)}, status_code=500)
+
+
+@app.patch("/api/ledger/vouchers/{voucher_id}/attachments/{attachment_id}")
+async def ledger_voucher_attachment_update(request: Request, voucher_id: str = Path(...),
+                                           attachment_id: str = Path(...)):
+    """Body: { caption }"""
+    try:
+        from services.ledger.voucher_attachment_service import update_attachment
+        return _response(await _run(update_attachment, voucher_id, attachment_id, await request.json()))
+    except Exception as e:
+        return JSONResponse(content={"status": "error", "message": str(e)}, status_code=500)
+
+
+@app.delete("/api/ledger/vouchers/{voucher_id}/attachments/{attachment_id}")
+async def ledger_voucher_attachment_delete(voucher_id: str = Path(...), attachment_id: str = Path(...),
+                                           user_id: str = Query(None), path: str = Query(None)):
+    """Soft delete. Before migration 034 use attachment_id = 'file' and pass ?path=..."""
+    try:
+        from services.ledger.voucher_attachment_service import delete_attachment
+        return _response(await _run(delete_attachment, voucher_id, attachment_id, path, user_id))
     except Exception as e:
         return JSONResponse(content={"status": "error", "message": str(e)}, status_code=500)
 

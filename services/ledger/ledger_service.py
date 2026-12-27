@@ -379,6 +379,14 @@ def get_ledger_statement(ledger_id: str, from_date: str | None = None, to_date: 
             "source": v.get("source"),   # original create body (party screens), else null
         })
 
+    try:
+        from services.ledger.voucher_attachment_service import counts_for
+        att = counts_for(sb, [e["voucher_id"] for e in statement])
+    except Exception:
+        att = {}
+    for e in statement:
+        e["attachment_count"] = att.get(e["voucher_id"], 0)
+
     closing_amount, closing_side = _split_signed(running)
     opening_amount, opening_side = _split_signed(_signed(float(ledger["opening_balance"]), ledger["opening_balance_type"]))
     return {
